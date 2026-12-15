@@ -1,0 +1,59 @@
+# Namespace-scoped example. Replace <client-id> with the federated managed identity's client id and
+# grant that identity access to each ACR (see README "Azure permissions").
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: stowage-sa
+  namespace: platform-tools
+  annotations:
+    azure.workload.identity/client-id: "<client-id>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: stowage, namespace: platform-tools, labels: {app: stowage}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: stowage}}
+  template:
+    metadata:
+      labels:
+        app: stowage
+        azure.workload.identity/use: "true"   # must be on the POD, not the Deployment
+    spec:
+      serviceAccountName: stowage-sa
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: stowage
+          image: ghcr.io/your-org/stowage:v1.0.0
+          args: ["--config=/etc/stowage/config.yaml"]
+          ports: [{containerPort: 8080, name: http}]
+          envFrom: [{secretRef: {name: stowage-secrets}}]
+          volumeMounts: [{name: config, mountPath: /etc/stowage, readOnly: true}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          livenessProbe: {httpGet: {path: /healthz, port: http}}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 30}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}
+      volumes: [{name: config, configMap: {name: stowage-config}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: stowage, namespace: platform-tools}
+spec:
+  selector: {app: stowage}
+  ports: [{port: 80, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: stowage
+  namespace: platform-tools
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [stowage.internal.company.com], secretName: stowage-tls}]
+  rules:
+    - host: stowage.internal.company.com
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: stowage, port: {number: 80}}}}

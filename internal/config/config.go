@@ -1,0 +1,174 @@
+// Package config loads the YAML configuration with ${ENV_VAR} interpolation.
+package config
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Config struct {
+	Server     Server     `yaml:"server"`
+	Auth       Auth       `yaml:"auth"`
+	Registries []Registry `yaml:"registries"`
+}
+
+type Server struct {
+	Port         int           `yaml:"port"`
+	BasePath     string        `yaml:"basePath"`
+	ReadTimeout  time.Duration `yaml:"readTimeout"`
+	WriteTimeout time.Duration `yaml:"writeTimeout"`
+	CacheTTL     time.Duration `yaml:"cacheTTL"`
+	Title        string        `yaml:"title"`
+}
+
+type Auth struct {
+	Mode  string `yaml:"mode"` // none | basic | proxy
+	Basic struct {
+		Username string `yaml:"username"`
+		Password string `yaml:"password"`
+	} `yaml:"basic"`
+	Proxy struct {
+		UserHeader string `yaml:"userHeader"`
+	} `yaml:"proxy"`
+}
+
+type Registry struct {
+	ID                 string `yaml:"id"`
+	Name               string `yaml:"name"`
+	Type               string `yaml:"type"` // acr | oci
+	URL                string `yaml:"url"`
+	AuthType           string `yaml:"authType"` // none | basic | token | default_azure_credential | workload_identity | managed_identity | client_secret | azure_cli
+	Username           string `yaml:"username"`
+	Password           string `yaml:"password"`
+	TenantID           string `yaml:"tenantId"`
+	ClientID           string `yaml:"clientId"`
+	ClientSecret       string `yaml:"clientSecret"`
+	Cloud              string `yaml:"cloud"` // public (default) | usgov | china
+	AllowDelete        bool   `yaml:"allowDelete"`
+	RequireConfirm     bool   `yaml:"requireConfirm"`
+	InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// Expand substitutes ${VAR}. An unset variable is an error, so a missing
+// secret fails at startup rather than as a confusing 401 later.
+func Expand(s string) (string, error) {
+	var missing []string
+	out := envRef.ReplaceAllStringFunc(s, func(m string) string {
+		name := envRef.FindStringSubmatch(m)[1]
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			missing = append(missing, name)
+		}
+		return v
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("environment variable(s) not set: %s", strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(raw)
+}
+
+func Parse(raw []byte) (*Config, error) {
+	// Expand only values, not comments, so commented examples don't need env vars.
+	var node yaml.Node
+	if err := yaml.Unmarshal(raw, &node); err != nil {
+		return nil, fmt.Errorf("parsing config: %w", err)
+	}
+	var expandErr error
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n.Kind == yaml.ScalarNode && n.Tag == "!!str" {
+			v, err := Expand(n.Value)
+			if err != nil && expandErr == nil {
+				expandErr = err
+			}
+			n.Value = v
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	walk(&node)
+	if expandErr != nil {
+		return nil, expandErr
+	}
+	var c Config
+	if err := node.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parsing config: %w", err)
+	}
+	return &c, c.normalize()
+}
+
+func (c *Config) normalize() error {
+	s := &c.Server
+	if s.Port == 0 {
+		s.Port = 8080
+	}
+	s.BasePath = "/" + strings.Trim(s.BasePath, "/")
+	if s.BasePath == "/" {
+		s.BasePath = ""
+	}
+	if s.ReadTimeout == 0 {
+		s.ReadTimeout = 15 * time.Second
+	}
+	if s.WriteTimeout == 0 {
+		s.WriteTimeout = 120 * time.Second
+	}
+	if s.CacheTTL == 0 {
+		s.CacheTTL = 30 * time.Second
+	}
+	if s.Title == "" {
+		s.Title = "Stowage"
+	}
+	switch c.Auth.Mode {
+	case "":
+		c.Auth.Mode = "none"
+	case "none", "basic", "proxy":
+	default:
+		return fmt.Errorf("auth.mode %q is not one of none|basic|proxy", c.Auth.Mode)
+	}
+	if c.Auth.Mode == "basic" && (c.Auth.Basic.Username == "" || c.Auth.Basic.Password == "") {
+		return fmt.Errorf("auth.mode basic requires auth.basic.username and password")
+	}
+	seen := map[string]bool{}
+	for i := range c.Registries {
+		r := &c.Registries[i]
+		if r.ID == "" || !regexp.MustCompile(`^[A-Za-z0-9_.-]+$`).MatchString(r.ID) {
+			return fmt.Errorf("registries[%d]: id is required and may only contain letters, digits, '_', '.', '-'", i)
+		}
+		if seen[r.ID] {
+			return fmt.Errorf("duplicate registry id %q", r.ID)
+		}
+		seen[r.ID] = true
+		if r.URL == "" {
+			return fmt.Errorf("registry %q: url is required", r.ID)
+		}
+		if r.Name == "" {
+			r.Name = r.ID
+		}
+		if r.Type == "" {
+			r.Type = "oci"
+			if strings.Contains(r.URL, ".azurecr.") {
+				r.Type = "acr"
+			}
+		}
+		if r.Type != "acr" && r.Type != "oci" {
+			return fmt.Errorf("registry %q: type %q is not acr|oci", r.ID, r.Type)
+		}
+	}
+	return nil
+}

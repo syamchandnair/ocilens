@@ -1,0 +1,4 @@
+/stowage
+/dist/
+*.test
+.env

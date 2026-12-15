@@ -1,0 +1,396 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+
+	"stowage/internal/config"
+	"stowage/internal/registry"
+	"stowage/internal/server"
+)
+
+type fakeTag struct {
+	name, digest string
+	created      time.Time
+	locked       bool
+}
+
+// fakeACR implements the slice of ACR the app uses, incl. Entra token exchange.
+type fakeACR struct {
+	mu        sync.Mutex
+	repos     map[string][]*fakeTag
+	throttled bool // first _tags call returns 429
+	exchanges int
+	deleted   []string
+}
+
+func jwt(exp time.Time) string {
+	p, _ := json.Marshal(map[string]any{"exp": exp.Unix()})
+	return "h." + base64.RawURLEncoding.EncodeToString(p) + ".s"
+}
+
+func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	host := r.Host
+	js := func(v any) { w.Header().Set("Content-Type", "application/json"); json.NewEncoder(w).Encode(v) }
+	switch {
+	case r.URL.Path == "/oauth2/exchange":
+		r.ParseForm()
+		if r.PostForm.Get("access_token") != "aad-token" || r.PostForm.Get("grant_type") != "access_token" {
+			http.Error(w, `{"errors":[{"code":"UNAUTHORIZED","message":"bad aad"}]}`, 401)
+			return
+		}
+		f.exchanges++
+		js(map[string]string{"refresh_token": jwt(time.Now().Add(time.Hour))})
+		return
+	case r.URL.Path == "/oauth2/token":
+		r.ParseForm()
+		if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") == "" {
+			http.Error(w, "bad", 401)
+			return
+		}
+		js(map[string]string{"access_token": "acc-" + jwt(time.Now().Add(time.Hour)) + "|" + r.PostForm.Get("scope")})
+		return
+	}
+	if a := r.Header.Get("Authorization"); !strings.HasPrefix(a, "Bearer acc-") {
+		w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="http://%s/oauth2/token",service="%s",scope="repository:x:*"`, host, host))
+		w.WriteHeader(401)
+		return
+	}
+	path := r.URL.Path
+	switch {
+	case path == "/v2/":
+		w.WriteHeader(200)
+	case path == "/acr/v1/_catalog" || path == "/v2/_catalog":
+		var names []string
+		for n := range f.repos {
+			names = append(names, n)
+		}
+		sortStrings(names)
+		last := r.URL.Query().Get("last")
+		var page []string
+		for _, n := range names {
+			if n > last {
+				page = append(page, n)
+			}
+		}
+		if len(page) > 2 { // force Link pagination
+			page = page[:2]
+			w.Header().Set("Link", fmt.Sprintf(`<%s?last=%s&n=2>; rel="next"`, path, url.QueryEscape(page[1])))
+		}
+		js(map[string]any{"repositories": page})
+	case strings.HasPrefix(path, "/acr/v1/") && strings.Contains(path, "/_tags"):
+		repo, tag, _ := strings.Cut(strings.TrimPrefix(path, "/acr/v1/"), "/_tags")
+		tag = strings.TrimPrefix(tag, "/")
+		ts := f.repos[repo]
+		switch r.Method {
+		case http.MethodGet:
+			if f.throttled {
+				f.throttled = false
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(429)
+				return
+			}
+			var out []map[string]any
+			for _, t := range ts {
+				out = append(out, map[string]any{"name": t.name, "digest": t.digest, "createdTime": t.created, "lastUpdateTime": t.created,
+					"changeableAttributes": map[string]bool{"deleteEnabled": !t.locked, "writeEnabled": !t.locked}})
+			}
+			js(map[string]any{"imageName": repo, "tags": out})
+		case http.MethodDelete:
+			for i, t := range ts {
+				if t.name == tag {
+					if t.locked {
+						http.Error(w, `{"errors":[{"code":"DENIED","message":"locked"}]}`, 405)
+						return
+					}
+					f.repos[repo] = append(ts[:i:i], ts[i+1:]...)
+					f.deleted = append(f.deleted, repo+":"+tag)
+					w.WriteHeader(202)
+					return
+				}
+			}
+			w.WriteHeader(404)
+		case http.MethodPatch:
+			var b struct{ Value struct{ DeleteEnabled bool } }
+			json.NewDecoder(r.Body).Decode(&b)
+			for _, t := range ts {
+				if t.name == tag {
+					t.locked = !b.Value.DeleteEnabled
+				}
+			}
+			w.WriteHeader(200)
+		}
+	case strings.HasPrefix(path, "/acr/v1/") && strings.HasSuffix(path, "/_manifests"):
+		repo := strings.TrimSuffix(strings.TrimPrefix(path, "/acr/v1/"), "/_manifests")
+		seen := map[string]bool{}
+		var out []map[string]any
+		for _, t := range f.repos[repo] {
+			if seen[t.digest] {
+				continue
+			}
+			seen[t.digest] = true
+			var tags []string
+			for _, u := range f.repos[repo] {
+				if u.digest == t.digest {
+					tags = append(tags, u.name)
+				}
+			}
+			out = append(out, map[string]any{"digest": t.digest, "imageSize": 1000, "architecture": "amd64", "os": "linux", "tags": tags,
+				"mediaType": "application/vnd.oci.image.manifest.v1+json", "createdTime": t.created})
+		}
+		js(map[string]any{"manifests": out})
+	case r.Method == http.MethodDelete && strings.Contains(path, "/manifests/"):
+		repo, dg, _ := strings.Cut(strings.TrimPrefix(path, "/v2/"), "/manifests/")
+		var keep []*fakeTag
+		for _, t := range f.repos[repo] {
+			if t.digest != dg {
+				keep = append(keep, t)
+			}
+		}
+		f.repos[repo] = keep
+		f.deleted = append(f.deleted, repo+"@"+dg)
+		w.WriteHeader(202)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func sortStrings(s []string) {
+	for i := range s {
+		for j := i + 1; j < len(s); j++ {
+			if s[j] < s[i] {
+				s[i], s[j] = s[j], s[i]
+			}
+		}
+	}
+}
+
+type fakeCred struct{}
+
+func (fakeCred) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken{Token: "aad-token", ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func dg(c byte) string { return "sha256:" + strings.Repeat(string(c), 64) }
+
+type env struct {
+	f  *fakeACR
+	ts *httptest.Server
+}
+
+func setup(t *testing.T, allowDelete, requireConfirm bool) env {
+	t.Helper()
+	now := time.Now()
+	f := &fakeACR{repos: map[string][]*fakeTag{
+		"platform/api":  {{"v3", dg('c'), now.Add(-1 * time.Hour), false}, {"v2", dg('b'), now.Add(-48 * time.Hour), false}, {"v1", dg('a'), now.Add(-96 * time.Hour), true}, {"v2-alias", dg('b'), now.Add(-48 * time.Hour), false}},
+		"platform/web":  {{"latest", dg('d'), now, false}},
+		"tools/cli":     {{"1.0", dg('e'), now, false}},
+		"standalone":    {{"x", dg('f'), now, false}},
+		"platform/jobs": {{"j", dg('1'), now, false}},
+	}, throttled: true}
+	up := httptest.NewServer(f)
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	c := registry.NewClient(u, up.Client(), &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"})
+	p := registry.NewACR(registry.Info{ID: "prod", Name: "Prod", Host: u.Host}, c)
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "none"},
+		Registries: []config.Registry{{ID: "prod", AllowDelete: allowDelete, RequireConfirm: requireConfirm}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"prod": p}).Handler())
+	t.Cleanup(s.Close)
+	return env{f, s}
+}
+
+func call(t *testing.T, method, u string, body any) (int, map[string]any) {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, u, rd)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestTreeTagsAndEntraAuth(t *testing.T) {
+	e := setup(t, true, false)
+	code, out := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/tree", nil)
+	if code != 200 || out["total"].(float64) != 5 { // 5 repos needs 3 catalog pages (Link pagination)
+		t.Fatalf("tree: %d %v", code, out)
+	}
+	tree := out["tree"].(map[string]any)
+	var names []string
+	for _, c := range tree["children"].([]any) {
+		names = append(names, c.(map[string]any)["name"].(string))
+	}
+	if strings.Join(names, ",") != "platform,standalone,tools" {
+		t.Fatalf("folders: %v", names)
+	}
+	// first _tags call is throttled with 429; client must retry transparently
+	code, out = call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/platform/api/tags?sort=name&order=asc", nil)
+	if code != 200 || out["total"].(float64) != 4 {
+		t.Fatalf("tags: %d %v", code, out)
+	}
+	first := out["tags"].([]any)[0].(map[string]any)
+	if first["name"] != "v1" || first["locked"] != true || first["size"].(float64) != 1000 || first["architecture"] != "amd64" {
+		t.Fatalf("tag meta not enriched: %v", first)
+	}
+	if e.f.exchanges != 1 {
+		t.Fatalf("expected the AAD->ACR exchange to be cached across scopes, got %d", e.f.exchanges)
+	}
+}
+
+func TestBulkDeleteGuardrails(t *testing.T) {
+	e := setup(t, true, false)
+	u := e.ts.URL + "/api/v1/registries/prod/repositories/platform/api/bulk-delete"
+	// dry run of a manifest delete flags the alias tag that would vanish too
+	_, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"tag": "v2", "mode": "manifest"}}})
+	r0 := out["results"].([]any)[0].(map[string]any)
+	if r0["status"] != "planned" || fmt.Sprint(r0["collateralTags"]) != "[v2-alias]" {
+		t.Fatalf("dry run: %v", r0)
+	}
+	if len(e.f.deleted) != 0 {
+		t.Fatal("dry run must not delete")
+	}
+	// real run: locked tag skipped, v3 untagged
+	_, out = call(t, "POST", u, map[string]any{"items": []map[string]string{{"tag": "v1"}, {"tag": "v3"}, {"tag": "ghost"}}})
+	sum := out["summary"].(map[string]any)
+	if sum["ok"] != 1.0 || sum["skipped"] != 2.0 {
+		t.Fatalf("summary: %v", sum)
+	}
+	if fmt.Sprint(e.f.deleted) != "[platform/api:v3]" {
+		t.Fatalf("deleted: %v", e.f.deleted)
+	}
+	// path-injection attempts are rejected before reaching the registry
+	code, _ := call(t, "POST", u, map[string]any{"items": []map[string]string{{"tag": "../../x"}}})
+	if code != 400 {
+		t.Fatalf("expected 400, got %d", code)
+	}
+}
+
+func TestReadOnlyAndConfirm(t *testing.T) {
+	ro := setup(t, false, false)
+	code, _ := call(t, "DELETE", ro.ts.URL+"/api/v1/registries/prod/repositories/platform/web/tags/latest", nil)
+	if code != 403 || len(ro.f.deleted) != 0 {
+		t.Fatalf("read-only registry must refuse deletes, got %d", code)
+	}
+	code, _ = call(t, "POST", ro.ts.URL+"/api/v1/registries/prod/repositories/platform/web/lock", map[string]any{"locked": true, "items": []map[string]string{{"tag": "latest"}}})
+	if code != 403 {
+		t.Fatalf("read-only must refuse lock, got %d", code)
+	}
+	cf := setup(t, true, true)
+	base := cf.ts.URL + "/api/v1/registries/prod/repositories/platform/web/tags/latest"
+	if code, _ := call(t, "DELETE", base, nil); code != 400 {
+		t.Fatalf("missing confirm should be 400, got %d", code)
+	}
+	if code, _ := call(t, "DELETE", base+"?confirm=platform/web", nil); code != 200 {
+		t.Fatalf("confirmed delete should pass, got %d", code)
+	}
+}
+
+func TestLockToggle(t *testing.T) {
+	e := setup(t, true, false)
+	b := e.ts.URL + "/api/v1/registries/prod/repositories/platform/web/"
+	call(t, "POST", b+"lock", map[string]any{"locked": true, "items": []map[string]string{{"tag": "latest"}}})
+	_, out := call(t, "POST", b+"bulk-delete", map[string]any{"items": []map[string]string{{"tag": "latest"}}})
+	if out["summary"].(map[string]any)["skipped"] != 1.0 {
+		t.Fatalf("locked tag must be skipped: %v", out)
+	}
+}
+
+func TestBasePathAndSearch(t *testing.T) {
+	e := setup(t, false, false)
+	code, out := call(t, "GET", e.ts.URL+"/api/v1/search?q=platform", nil)
+	if code != 200 || len(out["hits"].([]any)) != 3 {
+		t.Fatalf("search: %d %v", code, out)
+	}
+	resp, _ := http.Get(e.ts.URL + "/healthz")
+	if resp.StatusCode != 200 {
+		t.Fatal("healthz")
+	}
+	resp, _ = http.Get(e.ts.URL + "/readyz")
+	if resp.StatusCode != 200 {
+		t.Fatalf("readyz %d", resp.StatusCode)
+	}
+}
+
+func TestBasePathAndCSRF(t *testing.T) {
+	cfg := &config.Config{Server: config.Server{BasePath: "/stowage", CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "none"},
+		Registries: []config.Registry{{ID: "r", AllowDelete: true}}}
+	f := &fakeACR{repos: map[string][]*fakeTag{}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	p := registry.NewACR(registry.Info{ID: "r"}, registry.NewClient(u, up.Client(), nil))
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"r": p}).Handler())
+	defer s.Close()
+
+	get := func(path string, hdr map[string]string) (int, string) {
+		req, _ := http.NewRequest("GET", s.URL+path, nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if c, b := get("/stowage/", nil); c != 200 || !strings.Contains(b, `<base href="/stowage/">`) {
+		t.Fatalf("base injection: %d %s", c, b)
+	}
+	if c, b := get("/stowage/", map[string]string{"X-Forwarded-Prefix": "/team/tools"}); c != 200 || !strings.Contains(b, `<base href="/team/tools/">`) {
+		t.Fatalf("X-Forwarded-Prefix: %s", b)
+	}
+	if _, b := get("/stowage/", map[string]string{"X-Forwarded-Prefix": `/"><script>alert(1)</script>`}); strings.Contains(b, "<script>alert") {
+		t.Fatal("unsafe forwarded prefix must be ignored")
+	}
+	if c, _ := get("/api/v1/config/ui", nil); c != 404 {
+		t.Fatalf("API must only exist under base path, got %d", c)
+	}
+	if c, _ := get("/stowage/api/v1/config/ui", nil); c != 200 {
+		t.Fatal("api under base path")
+	}
+	// cross-origin mutation is rejected
+	req, _ := http.NewRequest("POST", s.URL+"/stowage/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Content-Type", "application/json")
+	resp, _ := http.DefaultClient.Do(req)
+	if resp.StatusCode != 403 {
+		t.Fatalf("CSRF: got %d", resp.StatusCode)
+	}
+	// non-JSON content type is rejected (blocks form-post CSRF)
+	req, _ = http.NewRequest("POST", s.URL+"/stowage/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "text/plain")
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != 415 {
+		t.Fatalf("content-type: got %d", resp.StatusCode)
+	}
+}

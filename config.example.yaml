@@ -1,0 +1,58 @@
+# Stowage configuration. ${ENV_VAR} is expanded in values; a missing variable fails startup.
+server:
+  port: 8080
+  basePath: "/"          # e.g. "/stowage" behind a subpath Ingress
+  cacheTTL: 30s          # catalog/tag listings are cached this long (mutations invalidate)
+  readTimeout: 15s
+  writeTimeout: 120s
+  title: Stowage
+
+# Inbound auth (who may use the UI): none | basic | proxy
+#  - proxy trusts an identity header set by oauth2-proxy / Ingress auth. Only use it when
+#    the app is NOT directly reachable, otherwise anyone can forge the header.
+auth:
+  mode: basic
+  basic:
+    username: admin
+    password: "${STOWAGE_ADMIN_PASSWORD}"
+  proxy:
+    userHeader: ""        # empty = X-Stowage-User, X-Auth-Request-Email, X-Auth-Request-User, X-Forwarded-User
+
+registries:
+  # AKS Workload Identity / managed identity / service principal env vars / az login (dev).
+  - id: prod-acr
+    name: Production ACR
+    type: acr
+    url: companyprod.azurecr.io
+    authType: default_azure_credential
+    allowDelete: false          # server-enforced: delete/lock requests get 403
+    requireConfirm: true        # server-enforced typed confirmation (repo name)
+
+  # Explicit service principal (other tenant, or no workload identity).
+  - id: partner-acr
+    name: Partner ACR
+    type: acr
+    url: partner.azurecr.io
+    authType: client_secret
+    tenantId: "${PARTNER_TENANT_ID}"
+    clientId: "${PARTNER_CLIENT_ID}"
+    clientSecret: "${PARTNER_CLIENT_SECRET}"
+    allowDelete: true
+
+  # ACR repository-scoped token (scope map) or admin user.
+  - id: dev-acr
+    name: Development ACR
+    type: acr
+    url: companydev.azurecr.io
+    authType: token
+    username: stowage-rw
+    password: "${DEV_ACR_TOKEN}"
+    allowDelete: true
+
+  # Any OCI / Docker Registry v2 endpoint (Harbor, GHCR, registry:2 ...). Read + delete by digest.
+  - id: local
+    name: Local registry
+    type: oci
+    url: http://registry.local:5000
+    authType: none
+    allowDelete: true
