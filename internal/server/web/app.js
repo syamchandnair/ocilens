@@ -385,6 +385,7 @@ async function deleteDialog(mode) {
       !canUntag && S.view === 'tags' ? h('div', { class: 'muted' }, 'This registry type deletes by manifest digest only.') : null,
       h('div', { class: 'list' }, ok.slice(0, 200).map(p => h('div', { class: 'mono' }, p.tag || p.digest)), ok.length > 200 ? h('div', { class: 'muted' }, `…and ${(ok.length - 200).toLocaleString()} more`) : null),
       collateral.length ? h('div', { class: 'note' }, `⚠ Also removes ${collateral.length} tag(s) that share these manifests but were not selected: ${collateral.slice(0, 12).join(', ')}${collateral.length > 12 ? '…' : ''}`) : null,
+      ok.some(p => p.warning) ? h('div', { class: 'note' }, `⚠ ${ok.filter(p => p.warning).length} manifest(s) not yet checked against multi-arch image indexes (large repository, scan still running). Cancel and retry shortly to include them in the check.`) : null,
       skip.length ? h('div', { class: 'note' }, `${skip.length} will be skipped: `, skip.slice(0, 5).map(p => `${p.tag || shortDigest(p.digest)} (${p.error})`).join('; '), skip.length > 5 ? '…' : '') : null,
       need ? h('div', {}, h('div', { class: 'muted' }, 'Type ', h('b', {}, need), ' to confirm:'), typed) : null].filter(Boolean));
     goBtn.disabled = !ok.length || !!need; if (need) typed.oninput = () => { goBtn.disabled = typed.value !== need || !ok.length; };

@@ -95,11 +95,21 @@ func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*Ta
 		for i, n := range names {
 			if n == cursor {
 				names = names[i+1:]
-				// A full page that ends at the cursor means the registry honours
-				// n but not last: later pages are unreachable. Fail rather than
-				// pass a partial list off as complete.
+				// Exactly n names ending at the cursor: either the registry
+				// ignores both n and last and has exactly n tags (complete), or
+				// it honours n but not last (later pages unreachable). Ask for
+				// one more to tell them apart, and fail rather than pass a
+				// partial list off as complete.
 				if len(names) == 0 && len(r.Tags) == limit {
-					return nil, &APIError{Status: 502, Message: "registry ignores the tag pagination marker (last); cannot list past the first page"}
+					var probe struct {
+						Tags []string `json:"tags"`
+					}
+					if _, err := o.c.getJSON(ctx, "/v2/"+escRepo(repo)+"/tags/list?n="+strconv.Itoa(limit+1), &probe); err != nil {
+						return nil, err
+					}
+					if len(probe.Tags) > limit {
+						return nil, &APIError{Status: 502, Message: "registry ignores the tag pagination marker (last); cannot list past the first page"}
+					}
 				}
 				break
 			}

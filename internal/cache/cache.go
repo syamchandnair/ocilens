@@ -27,8 +27,11 @@ type Cache[V any] struct {
 func New[V any](ttl time.Duration) *Cache[V] { return &Cache[V]{ttl: ttl, m: map[string]*entry[V]{}} }
 
 // Get returns the cached value for key or calls load. Errors are not cached.
-// fresh=true bypasses the cached value.
+// fresh=true bypasses the cached value. The load runs detached from ctx (one
+// aborted request must not fail every waiter), but Get itself returns as soon
+// as ctx is done; the load then finishes in the background and is cached.
 func (c *Cache[V]) Get(ctx context.Context, key string, fresh bool, load func(context.Context) (V, error)) (V, error) {
+	var zero V
 	for {
 		c.mu.Lock()
 		e := c.m[key]
@@ -39,7 +42,6 @@ func (c *Cache[V]) Get(ctx context.Context, key string, fresh bool, load func(co
 			case <-done:
 				continue // re-check: the loader may have failed
 			case <-ctx.Done():
-				var zero V
 				return zero, ctx.Err()
 			}
 		}
@@ -48,29 +50,50 @@ func (c *Cache[V]) Get(ctx context.Context, key string, fresh bool, load func(co
 			c.mu.Unlock()
 			return v, nil
 		}
-		e = &entry[V]{done: make(chan struct{}), loading: true}
-		c.m[key] = e
+		e = c.startLocked(ctx, key, load)
 		c.mu.Unlock()
+		select {
+		case <-e.done:
+			return e.val, e.err
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+	}
+}
 
-		// Detach from the caller's cancellation so one aborted request does
-		// not fail every waiter; bound it instead.
+// Peek returns a fresh cached value without loading.
+func (c *Cache[V]) Peek(key string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.m[key]; e != nil && !e.loading && e.err == nil && time.Since(e.at) < c.ttl {
+		return e.val, true
+	}
+	var zero V
+	return zero, false
+}
+
+// startLocked registers a loading entry and runs load in a goroutine bounded
+// to two minutes. c.mu must be held.
+func (c *Cache[V]) startLocked(ctx context.Context, key string, load func(context.Context) (V, error)) *entry[V] {
+	e := &entry[V]{done: make(chan struct{}), loading: true}
+	c.m[key] = e
+	go func() {
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		v, err := load(lctx)
 		cancel()
-
 		c.mu.Lock()
+		defer c.mu.Unlock()
+		e.val, e.err, e.loading = v, err, false
 		if err != nil || e.stale {
 			if c.m[key] == e {
 				delete(c.m, key)
 			}
-			e.loading = false
 		} else {
-			e.val, e.at, e.loading = v, time.Now(), false
+			e.at = time.Now()
 		}
 		close(e.done)
-		c.mu.Unlock()
-		return v, err
-	}
+	}()
+	return e
 }
 
 // InvalidatePrefix drops every key starting with prefix.

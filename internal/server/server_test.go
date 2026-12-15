@@ -43,6 +43,8 @@ type fakeACR struct {
 	untagged  map[string][]string // repo -> untagged manifest digests
 	noMedia   bool                // manifest listing omits mediaType (like GHCR)
 	indexGets int                 // GETs of image index manifests
+	manDelay  time.Duration       // per _manifests list page
+	base      string              // the fake's URL
 }
 
 func jwt(exp time.Time) string {
@@ -183,7 +185,18 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		js(map[string]any{"manifest": map[string]any{"digest": dg, "tags": tags, "changeableAttributes": map[string]bool{"deleteEnabled": true, "writeEnabled": true}}})
+	case strings.HasPrefix(path, "/v2/") && strings.HasSuffix(path, "/tags/list"):
+		repo := strings.TrimSuffix(strings.TrimPrefix(path, "/v2/"), "/tags/list")
+		var names []string
+		for _, t := range f.repos[repo] {
+			names = append(names, t.name)
+		}
+		sortStrings(names)
+		js(map[string]any{"name": repo, "tags": names})
 	case strings.HasPrefix(path, "/acr/v1/") && strings.HasSuffix(path, "/_manifests"):
+		if f.manDelay > 0 {
+			time.Sleep(f.manDelay)
+		}
 		repo := strings.TrimSuffix(strings.TrimPrefix(path, "/acr/v1/"), "/_manifests")
 		seen := map[string]bool{}
 		var out []map[string]any
@@ -217,7 +230,12 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		js(map[string]any{"manifests": out})
 	case r.Method == http.MethodHead && strings.HasPrefix(path, "/v2/") && strings.Contains(path, "/manifests/"):
-		dg := path[strings.LastIndex(path, "/")+1:]
+		repo, dg, _ := strings.Cut(strings.TrimPrefix(path, "/v2/"), "/manifests/")
+		for _, t := range f.repos[repo] { // a tag reference resolves to its digest
+			if t.name == dg {
+				dg = t.digest
+			}
+		}
 		w.Header().Set("Docker-Content-Digest", dg)
 		if f.index[dg] != nil {
 			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
@@ -305,6 +323,7 @@ func setup(t *testing.T, allowDelete, requireConfirm bool) env {
 	}, throttled: true}
 	up := httptest.NewServer(f)
 	t.Cleanup(up.Close)
+	f.base = up.URL
 	u, _ := url.Parse(up.URL)
 	c := registry.NewClient(u, up.Client(), &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"})
 	p := registry.NewACR(registry.Info{ID: "prod", Name: "Prod", Host: u.Host}, c)
@@ -862,5 +881,60 @@ func TestIndexCheckWithoutListingMediaType(t *testing.T) {
 	}
 	if e.f.indexGets != 1 {
 		t.Fatalf("only the index should be downloaded, got %d GETs", e.f.indexGets)
+	}
+}
+
+func TestTaggedDeleteDoesNotWaitForIndexScan(t *testing.T) {
+	defer server.SetTagIndexBudget(50 * time.Millisecond)()
+	e := setup(t, true, false)
+	withIndex(e, false)
+	e.f.mu.Lock()
+	e.f.manDelay = 600 * time.Millisecond // huge repository: the scan is slow
+	e.f.mu.Unlock()
+	dry := func() map[string]any {
+		_, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/tools/cli/bulk-delete",
+			map[string]any{"dryRun": true, "items": []map[string]string{{"tag": "1.0", "mode": "manifest"}}})
+		return out["results"].([]any)[0].(map[string]any)
+	}
+	start := time.Now()
+	r := dry()
+	if time.Since(start) > 400*time.Millisecond || r["status"] != "planned" || r["warning"] == nil {
+		t.Fatalf("tagged delete must not wait for the scan: %v after %v", r, time.Since(start))
+	}
+	time.Sleep(800 * time.Millisecond) // background scan finishes and is cached
+	if r := dry(); r["status"] != "planned" || r["warning"] != nil {
+		t.Fatalf("after the scan the item is checked: %v", r)
+	}
+}
+
+func TestDeletingIndexReleasesItsPlatformManifests(t *testing.T) {
+	e := setup(t, true, false)
+	withIndex(e, false)
+	u := e.ts.URL + "/api/v1/registries/prod/repositories/tools/cli/bulk-delete"
+	if _, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('8')}}}); statuses(t, out) != "skipped" {
+		t.Fatalf("child of a live index: %v", out)
+	}
+	if _, out := call(t, "POST", u, map[string]any{"items": []map[string]string{{"tag": "multi", "mode": "manifest"}}}); statuses(t, out) != "ok" {
+		t.Fatalf("delete index: %v", out)
+	}
+	if _, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('8')}}}); statuses(t, out) != "planned" {
+		t.Fatalf("after its index is gone the manifest may be deleted: %v", out)
+	}
+}
+
+func TestIndexProtectionOnGenericOCI(t *testing.T) {
+	e := setup(t, true, false) // reuse the fake: it also speaks plain V2 tags/list
+	withIndex(e, false)
+	up, _ := url.Parse(e.f.base)
+	c := registry.NewClient(up, http.DefaultClient, &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"})
+	p := registry.NewOCI(registry.Info{ID: "oci", Host: up.Host}, c)
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "none"},
+		Registries: []config.Registry{{ID: "oci", AllowDelete: true}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"oci": p}).Handler())
+	defer s.Close()
+	_, out := call(t, "POST", s.URL+"/api/v1/registries/oci/repositories/tools/cli/bulk-delete",
+		map[string]any{"dryRun": true, "items": []map[string]string{{"tag": "1.0-amd64", "mode": "manifest"}, {"tag": "1.0", "mode": "manifest"}}})
+	if got := statuses(t, out); got != "skipped,planned" {
+		t.Fatalf("statuses %s: %v", got, out)
 	}
 }
