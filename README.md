@@ -54,8 +54,9 @@ counts only for GHCR (no cheap per-repository tag count). Helm charts, signature
 are labelled in the inspect panel.
 
 > **Multi-arch images:** the platform manifests of an image index show up as *untagged* manifests (on ACR and GHCR).
-> Deleting them would break the index, so OCILens skips any untagged manifest referenced by an index in the same
-> repository (the delete preview lists them as skipped).
+> Deleting them would break the index, so OCILens skips any manifest (tagged or not) referenced by an index in the
+> same repository (the delete preview lists them as skipped). On a very large repository the first index scan runs in
+> the background; until it completes, manifest deletes there are skipped with "retry shortly".
 
 ## Overview dashboard
 

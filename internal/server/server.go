@@ -37,13 +37,15 @@ type Server struct {
 	order []string
 	audit *slog.Logger
 
-	repos  *cache.Cache[[]string]
-	tags   *cache.Cache[[]registry.Tag]
-	counts *cache.Cache[int]
-	mans   *cache.Cache[[]registry.ManifestInfo]
-	kids   *cache.Cache[*indexSet] // what image indexes reference, per repository
-	health *cache.Cache[map[string]string]
-	stats  *statsStore
+	repos   *cache.Cache[[]string]
+	tags    *cache.Cache[[]registry.Tag]
+	counts  *cache.Cache[int]
+	mans    *cache.Cache[[]registry.ManifestInfo]
+	kids    *cache.Cache[*indexSet] // what image indexes reference, per repository
+	idxMu   sync.Mutex
+	idxBase map[string]*indexSet // last complete scan per repository (see indexScan)
+	health  *cache.Cache[map[string]string]
+	stats   *statsStore
 }
 
 func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
@@ -54,10 +56,12 @@ func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
 		tags:   cache.New[[]registry.Tag](cfg.Server.CacheTTL),
 		counts: cache.New[int](cfg.Server.CacheTTL),
 		mans:   cache.New[[]registry.ManifestInfo](cfg.Server.CacheTTL),
-		// Kept longer than listings so a delete preview and its confirmation share
-		// one scan; deleting an index drops it (see runDeletes).
-		kids:   cache.New[*indexSet](max(cfg.Server.CacheTTL, 2*time.Minute)),
-		health: cache.New[map[string]string](cfg.Server.CacheTTL),
+		// As fresh as the listings, so a newly pushed index is seen; rescans
+		// are cheap because index manifests are reused from idxBase. A scan
+		// of a huge repository may run long in the background.
+		kids:    cache.New[*indexSet](cfg.Server.CacheTTL).WithLoadTimeout(15 * time.Minute),
+		idxBase: map[string]*indexSet{},
+		health:  cache.New[map[string]string](cfg.Server.CacheTTL),
 	}
 	for _, rc := range cfg.Registries {
 		s.regs[rc.ID] = &reg{p: providers[rc.ID], allowDelete: rc.AllowDelete, requireConfirm: rc.RequireConfirm}

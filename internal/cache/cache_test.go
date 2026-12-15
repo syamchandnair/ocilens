@@ -73,3 +73,14 @@ func TestCallerDeadlineDoesNotAbortLoad(t *testing.T) {
 		t.Fatalf("the background load must finish and be cached: %d %v", v, err)
 	}
 }
+
+func TestLoadTimeout(t *testing.T) {
+	c := New[int](time.Minute).WithLoadTimeout(20 * time.Millisecond)
+	_, err := c.Get(context.Background(), "k", false, func(ctx context.Context) (int, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the load's deadline", err)
+	}
+}

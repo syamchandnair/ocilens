@@ -131,7 +131,7 @@ func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*Ta
 		go func(i int, n string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			d, err := o.headDigest(ctx, repo, n)
+			d, mt, err := o.headManifest(ctx, repo, n)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -140,7 +140,7 @@ func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*Ta
 				mu.Unlock()
 				return
 			}
-			page.Tags[i].Digest = d
+			page.Tags[i].Digest, page.Tags[i].MediaType = d, mt
 		}(i, n)
 	}
 	wg.Wait()
@@ -194,29 +194,28 @@ func (o *OCI) ManifestsPage(ctx context.Context, repo, cursor string, limit int)
 }
 
 func (o *OCI) headDigest(ctx context.Context, repo, ref string) (string, error) {
+	d, _, err := o.headManifest(ctx, repo, ref)
+	return d, err
+}
+
+// headManifest returns a manifest's digest and media type from one HEAD.
+func (o *OCI) headManifest(ctx context.Context, repo, ref string) (digest, mediaType string, err error) {
 	resp, err := o.c.Do(ctx, http.MethodHead, "/v2/"+escRepo(repo)+"/manifests/"+ref, http.Header{"Accept": {acceptManifests}}, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return "", errorFrom(resp)
+		return "", "", errorFrom(resp)
 	}
-	return resp.Header.Get("Docker-Content-Digest"), nil
+	return resp.Header.Get("Docker-Content-Digest"), resp.Header.Get("Content-Type"), nil
 }
 
 // MediaType returns a manifest's media type from a HEAD request (no body, no
 // config blob), for listings that do not carry it.
 func (o *OCI) MediaType(ctx context.Context, repo, ref string) (string, error) {
-	resp, err := o.c.Do(ctx, http.MethodHead, "/v2/"+escRepo(repo)+"/manifests/"+ref, http.Header{"Accept": {acceptManifests}}, nil)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		return "", errorFrom(resp)
-	}
-	return resp.Header.Get("Content-Type"), nil
+	_, mt, err := o.headManifest(ctx, repo, ref)
+	return mt, err
 }
 
 func (o *OCI) Manifests(ctx context.Context, repo string) ([]ManifestInfo, error) {

@@ -316,21 +316,33 @@ func isIndex(mediaType string) bool {
 	return strings.Contains(mediaType, "index") || strings.Contains(mediaType, "manifest.list")
 }
 
-// tagIndexBudget bounds how long a delete of a tagged manifest waits for the
-// repository's index scan. Untagged manifests are the usual platform
-// manifests of an index, so they always wait for the full scan; a tagged one
-// rarely is, and on a huge repository the scan must not block its delete.
-var tagIndexBudget = 10 * time.Second
+// tagIndexBudget bounds how long a delete of a tagged manifest waits for a
+// fresh index scan before it falls back to the last complete one. Untagged
+// manifests are the usual platform manifests of an index, so they wait up to
+// untaggedIndexBudget for a fresh scan. Neither may block a whole request on a
+// huge repository: the scan carries on in the background.
+var (
+	tagIndexBudget      = 10 * time.Second
+	untaggedIndexBudget = 45 * time.Second
+	indexBaseMaxAge     = 30 * time.Minute
+)
+
+// errScanRunning: no index scan is available yet for the repository.
+var errScanRunning = errors.New("the multi-arch image index scan of this large repository is still running; retry shortly")
 
 // indexChild reports whether digest is referenced by an image index in the
-// repository. For untagged manifests it waits for the scan. For tagged ones it
-// waits at most tagIndexBudget; checked=false means the scan was still running
-// (it continues in the background and later requests use its result).
+// repository. checked=false (tagged only) means no scan is available yet.
 func (rs *resolver) indexChild(digest string, untagged bool) (parent, checked bool, err error) {
 	key := cacheKey(rs.id, rs.repo)
-	load := rs.s.indexScan(rs.g, rs.repo)
 	if untagged {
-		rs.idxOnce.Do(func() { rs.idxSet, rs.idxErr = rs.s.kids.Get(rs.ctx, key, false, load) })
+		rs.idxOnce.Do(func() {
+			c, cancel := context.WithTimeout(rs.ctx, untaggedIndexBudget)
+			defer cancel()
+			rs.idxSet, rs.idxErr = rs.s.kids.Get(c, key, false, rs.s.indexScan(rs.g, rs.id, rs.repo))
+			if rs.idxErr != nil && c.Err() != nil {
+				rs.idxErr = errScanRunning // the scan continues in the background
+			}
+		})
 		if rs.idxErr != nil {
 			return false, false, rs.idxErr
 		}
@@ -339,24 +351,83 @@ func (rs *resolver) indexChild(digest string, untagged bool) (parent, checked bo
 	rs.quickOnce.Do(func() {
 		c, cancel := context.WithTimeout(rs.ctx, tagIndexBudget)
 		defer cancel()
-		rs.quickSet, rs.quickErr = rs.s.kids.Get(c, key, false, load)
-		if errors.Is(rs.quickErr, context.DeadlineExceeded) && rs.ctx.Err() == nil {
-			rs.quickErr = nil // budget spent, scan still running: not checked
+		rs.quickSet, rs.quickErr = rs.s.kids.Get(c, key, false, rs.s.indexScan(rs.g, rs.id, rs.repo))
+		if rs.quickErr != nil && c.Err() != nil && rs.ctx.Err() == nil {
+			// Budget spent, fresh scan still running: use the last complete one.
+			rs.quickSet, rs.quickErr = rs.s.lastIndexSet(key, indexBaseMaxAge), nil
 		}
 	})
-	if rs.quickErr != nil {
+	// A fresh scan that completed since (e.g. for an untagged item of this
+	// request) beats the quick answer.
+	set := rs.quickSet
+	if fresh, ok := rs.s.kids.Peek(key); ok {
+		set = fresh
+	} else if rs.quickErr != nil {
 		return false, false, rs.quickErr
 	}
-	if rs.quickSet == nil {
+	if set == nil {
 		return false, false, nil
 	}
-	return rs.quickSet.children[digest], true, nil
+	return set.children[digest], true, nil
 }
 
 // indexSet is what a repository's image indexes reference.
 type indexSet struct {
-	indexes  map[string]bool // digests of the image indexes themselves
-	children map[string]bool // digests they reference
+	at       time.Time           // when the listing it was built from was read
+	indexes  map[string][]string // index digest -> digests it references
+	children map[string]bool     // union of indexes' references
+	types    map[string]string   // media types learnt by HEAD, per digest
+}
+
+// lastIndexSet returns the last complete scan of key if younger than maxAge.
+func (s *Server) lastIndexSet(key string, maxAge time.Duration) *indexSet {
+	s.idxMu.Lock()
+	defer s.idxMu.Unlock()
+	if b := s.idxBase[key]; b != nil && time.Since(b.at) < maxAge {
+		return b
+	}
+	return nil
+}
+
+// storeIndexSet records set as key's last complete scan unless a newer one
+// (or a delete since its listing was read) is already there.
+func (s *Server) storeIndexSet(key string, set *indexSet) {
+	s.idxMu.Lock()
+	defer s.idxMu.Unlock()
+	if b := s.idxBase[key]; b == nil || set.at.After(b.at) {
+		s.idxBase[key] = set
+	}
+}
+
+// forgetIndexes drops deleted indexes from key's last complete scan and stamps
+// it with the delete time, so a scan whose listing predates the delete cannot
+// replace it.
+func (s *Server) forgetIndexes(key string, gone []string) {
+	s.idxMu.Lock()
+	defer s.idxMu.Unlock()
+	b := s.idxBase[key]
+	if b == nil {
+		return
+	}
+	n := &indexSet{at: time.Now(), indexes: map[string][]string{}, types: b.types}
+	for d, k := range b.indexes {
+		n.indexes[d] = k
+	}
+	for _, d := range gone {
+		delete(n.indexes, d)
+	}
+	n.children = childrenOf(n.indexes)
+	s.idxBase[key] = n
+}
+
+func childrenOf(indexes map[string][]string) map[string]bool {
+	out := map[string]bool{}
+	for _, kids := range indexes {
+		for _, k := range kids {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // mediaTyper is implemented by providers that can tell a manifest's media type
@@ -367,11 +438,16 @@ type mediaTyper interface {
 
 // indexScan returns the loader for a repository's indexSet. Candidates come
 // from the manifest listing when the provider has one, otherwise from the tag
-// listing. Unknown media types are learnt with a HEAD; only real indexes are
-// downloaded. Results are cached in s.kids, which a delete of an index drops.
-func (s *Server) indexScan(g *reg, repo string) func(context.Context) (*indexSet, error) {
+// listing (which carries media types on generic OCI). Manifests are immutable
+// by digest, so media types and index contents known from the last complete
+// scan are reused: a rescan costs one listing plus whatever is new.
+func (s *Server) indexScan(g *reg, id, repo string) func(context.Context) (*indexSet, error) {
+	key := cacheKey(id, repo)
 	return func(c context.Context) (*indexSet, error) {
-		set := &indexSet{indexes: map[string]bool{}, children: map[string]bool{}}
+		c, cancel := context.WithCancel(c)
+		defer cancel()
+		set := &indexSet{at: time.Now(), indexes: map[string][]string{}, types: map[string]string{}}
+		prev := s.lastIndexSet(key, 24*time.Hour)
 		mt, _ := g.p.(mediaTyper)
 		var cands []registry.ManifestInfo
 		if g.p.Info().Capabilities.ManifestListing {
@@ -382,6 +458,7 @@ func (s *Server) indexScan(g *reg, repo string) func(context.Context) (*indexSet
 			cands = ms
 		} else {
 			if mt == nil {
+				set.children = map[string]bool{}
 				return set, nil
 			}
 			tags, err := g.p.Tags(c, repo)
@@ -392,7 +469,7 @@ func (s *Server) indexScan(g *reg, repo string) func(context.Context) (*indexSet
 			for _, t := range tags {
 				if t.Digest != "" && !seen[t.Digest] {
 					seen[t.Digest] = true
-					cands = append(cands, registry.ManifestInfo{Digest: t.Digest, Tags: []string{t.Name}})
+					cands = append(cands, registry.ManifestInfo{Digest: t.Digest, MediaType: t.MediaType, Tags: []string{t.Name}})
 				}
 			}
 		}
@@ -403,25 +480,43 @@ func (s *Server) indexScan(g *reg, repo string) func(context.Context) (*indexSet
 			sem   = make(chan struct{}, 8)
 		)
 		for _, m := range cands {
+			typ := m.MediaType
+			if typ == "" && prev != nil {
+				typ = prev.types[m.Digest]
+			}
+			if typ != "" && m.MediaType == "" {
+				set.types[m.Digest] = typ
+			}
 			// Without a media type, ask with a HEAD for tagged manifests
 			// (indexes are pushed under a tag).
-			if m.MediaType == "" && (mt == nil || len(m.Tags) == 0) || m.MediaType != "" && !isIndex(m.MediaType) {
+			if typ == "" && (mt == nil || len(m.Tags) == 0) || typ != "" && !isIndex(typ) {
 				continue
+			}
+			if prev != nil {
+				if kids, ok := prev.indexes[m.Digest]; ok {
+					set.indexes[m.Digest] = kids
+					continue
+				}
+			}
+			if c.Err() != nil {
+				break
 			}
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(m registry.ManifestInfo) {
+			go func(m registry.ManifestInfo, typ string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				var kids []string
-				typ, err := m.MediaType, error(nil)
-				if typ == "" {
+				var err error
+				learnt := typ == ""
+				if learnt {
 					typ, err = mt.MediaType(c, repo, m.Digest)
 				}
+				var kids []string
 				isIdx := err == nil && isIndex(typ)
 				if isIdx {
 					var md *registry.ManifestDetail
 					if md, err = g.p.Manifest(c, repo, m.Digest); err == nil {
+						kids = []string{}
 						for _, x := range md.Manifests {
 							kids = append(kids, x.Digest)
 						}
@@ -429,21 +524,30 @@ func (s *Server) indexScan(g *reg, repo string) func(context.Context) (*indexSet
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				if err != nil && first == nil {
-					first = err
+				if err != nil {
+					if first == nil {
+						first = err
+						cancel() // the scan has failed; stop the rest
+					}
+					return
+				}
+				if learnt {
+					set.types[m.Digest] = typ
 				}
 				if isIdx {
-					set.indexes[m.Digest] = true
+					set.indexes[m.Digest] = kids
 				}
-				for _, k := range kids {
-					set.children[k] = true
-				}
-			}(m)
+			}(m, typ)
 		}
 		wg.Wait()
 		if first != nil {
 			return nil, first
 		}
+		if err := c.Err(); err != nil {
+			return nil, err
+		}
+		set.children = childrenOf(set.indexes)
+		s.storeIndexSet(key, set)
 		return set, nil
 	}
 }
@@ -556,16 +660,23 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 				}
 				// Tagged or not, a manifest an index points at must stay.
 				parent, checked, err := rs.indexChild(digest, len(tags) == 0)
-				if err != nil {
+				switch {
+				case errors.Is(err, errScanRunning):
+					res.Status, res.Error = "skipped", err.Error()
+					return
+				case err != nil:
 					res.Status, res.Error = "failed", "could not check image indexes: "+err.Error()
 					return
-				}
-				if parent {
+				case parent:
 					res.Status, res.Error = "skipped", "platform manifest of a multi-arch image index (deleting it would break that image)"
 					return
-				}
-				if !checked {
-					res.Warning = "not checked against multi-arch image indexes yet (large repository; the scan continues in the background)"
+				case !checked && !dry:
+					// Never delete a manifest unchecked: it may be a platform
+					// manifest of an index.
+					res.Status, res.Error = "skipped", errScanRunning.Error()
+					return
+				case !checked:
+					res.Warning = "not yet checked against multi-arch image indexes (large repository; the scan is still running): it will be skipped unless the scan finishes first"
 				}
 				for _, n := range tags {
 					if !selected[n] {
@@ -608,13 +719,19 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 		s.invalidate(id, repo)
 		// The index scan survives ordinary deletes (they can only shrink what
 		// indexes reference), but not the delete of an index itself: its
-		// platform manifests are free to go now.
-		if set, ok := s.kids.Peek(cacheKey(id, repo)); ok {
+		// platform manifests are free to go now. Drop it from the last
+		// complete scan and mark any cached or in-flight scan stale.
+		key := cacheKey(id, repo)
+		if base := s.lastIndexSet(key, 24*time.Hour); base != nil {
+			var gone []string
 			for _, x := range out {
-				if x.Status == "ok" && set.indexes[x.Digest] {
-					s.kids.InvalidatePrefix(cacheKey(id, repo))
-					break
+				if _, isIdx := base.indexes[x.Digest]; isIdx && x.Status == "ok" && x.Mode == "manifest" {
+					gone = append(gone, x.Digest)
 				}
+			}
+			if len(gone) > 0 {
+				s.forgetIndexes(key, gone)
+				s.kids.InvalidatePrefix(key)
 			}
 		}
 	}

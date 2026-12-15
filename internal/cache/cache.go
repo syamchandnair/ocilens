@@ -19,12 +19,22 @@ type entry[V any] struct {
 }
 
 type Cache[V any] struct {
-	ttl time.Duration
-	mu  sync.Mutex
-	m   map[string]*entry[V]
+	ttl         time.Duration
+	loadTimeout time.Duration
+	mu          sync.Mutex
+	m           map[string]*entry[V]
 }
 
-func New[V any](ttl time.Duration) *Cache[V] { return &Cache[V]{ttl: ttl, m: map[string]*entry[V]{}} }
+func New[V any](ttl time.Duration) *Cache[V] {
+	return &Cache[V]{ttl: ttl, loadTimeout: 2 * time.Minute, m: map[string]*entry[V]{}}
+}
+
+// WithLoadTimeout sets how long one background load may run (default two
+// minutes) and returns c.
+func (c *Cache[V]) WithLoadTimeout(d time.Duration) *Cache[V] {
+	c.loadTimeout = d
+	return c
+}
 
 // Get returns the cached value for key or calls load. Errors are not cached.
 // fresh=true bypasses the cached value. The load runs detached from ctx (one
@@ -73,12 +83,12 @@ func (c *Cache[V]) Peek(key string) (V, bool) {
 }
 
 // startLocked registers a loading entry and runs load in a goroutine bounded
-// to two minutes. c.mu must be held.
+// by the load timeout. c.mu must be held.
 func (c *Cache[V]) startLocked(ctx context.Context, key string, load func(context.Context) (V, error)) *entry[V] {
 	e := &entry[V]{done: make(chan struct{}), loading: true}
 	c.m[key] = e
 	go func() {
-		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.loadTimeout)
 		v, err := load(lctx)
 		cancel()
 		c.mu.Lock()
