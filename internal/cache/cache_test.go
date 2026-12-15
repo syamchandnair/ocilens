@@ -57,3 +57,19 @@ func TestInvalidateDuringLoadIsNotCached(t *testing.T) {
 		t.Fatalf("got %d %v, want the post-invalidation value 2", v, err)
 	}
 }
+
+func TestCallerDeadlineDoesNotAbortLoad(t *testing.T) {
+	c := New[int](time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.Get(ctx, "k", false, func(context.Context) (int, error) { time.Sleep(150 * time.Millisecond); return 5, nil })
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("Get must return at the caller's deadline: %v after %v", err, time.Since(start))
+	}
+	time.Sleep(200 * time.Millisecond)
+	v, err := c.Get(context.Background(), "k", false, func(context.Context) (int, error) { return 9, nil })
+	if err != nil || v != 5 {
+		t.Fatalf("the background load must finish and be cached: %d %v", v, err)
+	}
+}

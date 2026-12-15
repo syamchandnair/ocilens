@@ -192,3 +192,15 @@ func TestOCIPagingIgnoringBothEndsCleanlyOnExactMultiple(t *testing.T) {
 		t.Fatalf("got %d tags, want 20", n)
 	}
 }
+
+func TestOCIPagingIgnoringBothWithExactlyOnePage(t *testing.T) {
+	o, _ := newSloppy(t, 10)
+	pg, err := o.TagsPage(context.Background(), "a", "", 10)
+	if err != nil || len(pg.Tags) != 10 || pg.Next == "" {
+		t.Fatalf("first page: %+v %v", pg, err)
+	}
+	pg, err = o.TagsPage(context.Background(), "a", pg.Next, 10)
+	if err != nil || len(pg.Tags) != 0 || pg.Next != "" {
+		t.Fatalf("a complete list must end cleanly, not error: %+v %v", pg, err)
+	}
+}
