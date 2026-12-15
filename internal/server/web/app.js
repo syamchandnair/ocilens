@@ -38,16 +38,32 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
-  sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '' };
+  sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0 };
+const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const curReg = () => S.cfg.registries.find(r => r.id === S.reg);
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
   if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers['Content-Type'] = 'application/json'; }
-  const r = await fetch('api/v1/' + path, init);
-  let j = null; try { j = await r.json(); } catch { /* empty */ }
-  if (!r.ok) { const e = new Error((j && j.error) || r.statusText); e.status = r.status; e.body = j; throw e; }
-  return j;
+  const idempotent = init.method === 'GET';
+  for (let attempt = 0; ; attempt++) {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 110000); init.signal = ctl.signal;
+    let r;
+    try { r = await fetch('api/v1/' + path, init); }
+    catch (e) {
+      clearTimeout(to);
+      if (idempotent && attempt < 2) { await sleep(600 * 2 ** attempt); continue; }
+      const err = new Error(e.name === 'AbortError' ? 'The request timed out.' : 'Lost connection to Stowage (network error, or a proxy/ingress timeout in front of it).');
+      err.network = true; throw err;
+    }
+    clearTimeout(to);
+    if (idempotent && [502, 503, 504].includes(r.status) && attempt < 2) { await sleep(600 * 2 ** attempt); continue; }
+    let j = null; try { j = await r.json(); } catch { /* empty */ }
+    if (!r.ok) { const e = new Error((j && j.error) || r.statusText); e.status = r.status; e.body = j; throw e; }
+    return j;
+  }
 }
 function toast(msg, err) { const t = h('div', { class: 'toast' + (err ? ' err' : '') }, msg); document.body.append(t); setTimeout(() => t.remove(), err ? 7000 : 2800); }
 async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { toast('Copy failed — select and copy manually', true); } }
@@ -60,10 +76,10 @@ async function route() {
   const path = parts.join('/');
   if (!reg) return render();
   if (reg !== S.reg || !S.tree) { S.reg = reg; S.tree = null; S.expanded = new Set(); await loadTree(); }
-  S.path = path; S.sel = new Set(); S.tags = []; S.mans = null; S.view = 'tags'; S.filter = ''; S.drawer = null;
+  S.path = path; S.sel = new Set(); S.tags = []; S.mans = null; S.manMap = {}; S.view = 'tags'; S.filter = ''; S.drawer = null; S.show = SHOW_STEP; S.loadToken++; S.tagLoader = S.manLoader = null;
   expandTo(path); render();
   const n = findNode(path);
-  if (n && n.isRepo) await loadRepo();
+  if (n && n.isRepo) loadRepo();
 }
 function expandTo(path) { const p = path.split('/'); for (let i = 1; i < p.length; i++) S.expanded.add(p.slice(0, i).join('/')); }
 function findNode(path) { if (!path) return S.tree; let n = S.tree; for (const p of path.split('/')) { n = n && (n.children || []).find(c => c.name === p); if (!n) return null; } return n; }
@@ -74,23 +90,45 @@ async function loadTree(refresh) {
   catch (e) { S.tree = { children: [], count: 0 }; S.error = e.message; toast('Loading repositories failed: ' + e.message, true); }
   S.loading = false; render();
 }
-async function loadRepo(refresh) {
-  const repo = S.path; S.loading = true; S.error = null; render();
+// Listings stream in bounded pages (the server caps each page by count and time),
+// so even repositories with a huge number of tags never need one long request.
+let renderTimer = null;
+function scheduleRender() { if (renderTimer) return; renderTimer = setTimeout(() => { renderTimer = null; render(); }, 250); }
+
+function newLoader(kind) { return { kind, cursor: '', n: 0, state: 'idle', err: null }; }
+async function runLoader(L) {
+  const token = S.loadToken, repo = S.path, reg = S.reg;
+  L.state = 'loading'; L.err = null; render();
   try {
-    let all = [], cursor = '';
     do {
-      const r = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(repo)}/tags?limit=2000${refresh ? '&refresh=1' : ''}${cursor ? '&cursor=' + cursor : ''}`);
-      all = all.concat(r.tags); cursor = r.nextCursor;
-    } while (cursor);
-    if (S.path !== repo) return; S.tags = all;
-    if (curReg().capabilities.manifestListing && S.view === 'manifests') await loadManifests(refresh);
-  } catch (e) { S.error = e.message; }
-  S.loading = false; render();
+      let r, tries = 0;
+      for (;;) {
+        try { r = await api(`registries/${encodeURIComponent(reg)}/repositories/${segs(repo)}/${L.kind}?limit=${PAGE}${L.cursor ? '&cursor=' + encodeURIComponent(L.cursor) : ''}`); break; }
+        catch (e) { if (e.status && e.status < 500 || ++tries > 3) throw e; await sleep(800 * tries); if (S.loadToken !== token || L.state !== 'loading') return; }
+      }
+      if (S.loadToken !== token) return;            // navigated away
+      if (L.kind === 'tags') S.tags.push(...r.tags);
+      else { S.mans = (S.mans || []).concat(r.manifests); for (const m of r.manifests) S.manMap[m.digest] = m; }
+      L.n += (r.tags || r.manifests).length; L.cursor = r.nextCursor || '';
+      if (L.state !== 'loading') { render(); return; } // stopped by the user
+      scheduleRender();
+    } while (L.cursor);
+    L.state = 'done';
+  } catch (e) { if (S.loadToken !== token) return; L.state = 'error'; L.err = e.message; }
+  if (S.loadToken === token) render();
 }
-async function loadManifests(refresh) {
-  const r = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(S.path)}/manifests${refresh ? '?refresh=1' : ''}`);
-  S.mans = r.manifests;
+function startTags() {
+  S.tags = []; S.manMap = {}; S.mans = null; S.manLoader = null; S.error = null;
+  S.tagLoader = newLoader('tags');
+  runLoader(S.tagLoader).then(maybeLoadSizes);
 }
+function maybeLoadSizes() {
+  const L = S.tagLoader, r = curReg();
+  if (!r || !r.capabilities.manifestListing || S.manLoader || !L || L.state !== 'done') return;
+  if (S.tags.length <= SIZES_AUTO_MAX) startManifests();
+}
+function startManifests() { S.manLoader = newLoader('manifests'); S.mans = []; runLoader(S.manLoader); }
+async function loadRepo() { S.loadToken++; startTags(); }
 
 // ---------- rendering ----------
 function render() {
@@ -166,8 +204,9 @@ function folderView(n) {
 }
 
 // ----- repository view -----
+function enrich(t) { const m = S.manMap[t.digest]; return m ? { ...t, size: m.size, os: m.os, architecture: m.architecture, multiArch: /index|manifest\.list/.test(m.mediaType || '') } : t; }
 function visibleTags() {
-  const f = S.filter.toLowerCase(); let t = S.tags.filter(x => !f || x.name.toLowerCase().includes(f) || x.digest.includes(f));
+  const f = S.filter.toLowerCase(); let t = S.tags.filter(x => !f || x.name.toLowerCase().includes(f) || x.digest.includes(f)).map(enrich);
   const k = { name: x => x.name.toLowerCase(), size: x => x.size || 0, created: x => x.createdAt || '', updated: x => x.updatedAt || '' }[S.sort];
   const dir = S.order === 'asc' ? 1 : -1;
   return t.sort((a, b) => (k(a) > k(b) ? 1 : k(a) < k(b) ? -1 : 0) * dir);
@@ -186,21 +225,37 @@ function repoView() {
   const hdr = (label, col, cls) => h('th', { class: (cls || '') + ' sortable', onclick: () => { if (S.sort === col) S.order = S.order === 'asc' ? 'desc' : 'asc'; else { S.sort = col; S.order = col === 'name' ? 'asc' : 'desc'; } render(); } }, label + (S.sort === col ? (S.order === 'asc' ? ' ▲' : ' ▼') : ''));
   const lockableOK = r.allowDelete && cap.lock;
   return h('div', {}, crumbs(), h('h1', {}, S.path),
-    h('div', { class: 'muted' }, isTags ? `${S.tags.length} tags` : `${(S.mans || []).length} manifests`, S.mans && S.view === 'manifests' ? ` · ${S.mans.filter(m => !m.tags.length).length} untagged` : ''),
-    cap.manifestListing ? h('div', { class: 'tabs' }, ['tags', 'manifests'].map(v => h('button', { class: S.view === v ? 'on' : '', onclick: async () => { S.view = v; S.sel = new Set(); S.filter = ''; if (v === 'manifests' && !S.mans) { S.loading = true; render(); try { await loadManifests(); } catch (e) { toast(e.message, true); } S.loading = false; } render(); } }, v === 'tags' ? 'Tags' : 'All manifests (incl. untagged)'))) : null,
+    h('div', { class: 'muted' }, isTags ? `${S.tags.length.toLocaleString()}${partial(S.tagLoader)} tags` : `${(S.mans || []).length.toLocaleString()}${partial(S.manLoader)} manifests`, !isTags && S.mans ? ` · ${S.mans.filter(m => !m.tags.length).length.toLocaleString()} untagged` : ''),
+    loaderBanner(isTags ? S.tagLoader : S.manLoader, isTags ? 'tags' : 'manifests'),
+    isTags ? sizesBanner() : null,
+    cap.manifestListing ? h('div', { class: 'tabs' }, ['tags', 'manifests'].map(v => h('button', { class: S.view === v ? 'on' : '', onclick: () => { S.view = v; S.sel = new Set(); S.filter = ''; S.show = SHOW_STEP; if (v === 'manifests' && !S.manLoader) startManifests(); else render(); } }, v === 'tags' ? 'Tags' : 'All manifests (incl. untagged)'))) : null,
     h('div', { class: 'toolbar' },
-      h('input', { id: 'rfilter', type: 'search', placeholder: isTags ? 'Filter tags or digest…' : 'Filter tag or digest…', value: S.filter, oninput: e => { S.filter = e.target.value; render(); } }),
+      h('input', { id: 'rfilter', type: 'search', placeholder: isTags ? 'Filter tags or digest…' : 'Filter tag or digest…', value: S.filter, oninput: e => { S.filter = e.target.value; S.show = SHOW_STEP; render(); } }),
       !isTags ? h('label', { class: 'row', style: 'margin:0' }, h('input', { type: 'checkbox', checked: S.untaggedOnly, onchange: e => { S.untaggedOnly = e.target.checked; render(); } }), 'Untagged only') : null,
       h('div', { class: 'spacer' }),
       r.allowDelete ? h('button', { class: 'btn', onclick: smartSelect, title: 'Select by age, count or pattern' }, icon('wand'), 'Smart select') : null,
-      h('button', { class: 'btn', onclick: () => loadRepo(true) }, icon('refresh'), 'Refresh'), S.loading ? h('span', { class: 'spin' }) : null),
+      h('button', { class: 'btn', onclick: () => { const v = S.view; loadRepo(); if (v === 'manifests') startManifests(); } }, icon('refresh'), 'Refresh')),
     S.sel.size ? bulkBar(lockableOK, isTags) : null,
     S.error ? h('div', { class: 'note err' }, S.error) : null,
     rows.length ? h('table', {}, h('thead', {}, h('tr', {},
-      h('th', { style: 'width:30px' }, r.allowDelete || lockableOK ? h('input', { type: 'checkbox', checked: !!allSel, title: 'Select all shown', onchange: e => { rows.forEach(x => e.target.checked ? S.sel.add(key(x)) : S.sel.delete(key(x))); render(); } }) : null),
+      h('th', { style: 'width:30px' }, r.allowDelete || lockableOK ? h('input', { type: 'checkbox', checked: !!allSel, title: 'Select all matching rows (including those not yet shown)', onchange: e => { rows.forEach(x => e.target.checked ? S.sel.add(key(x)) : S.sel.delete(key(x))); render(); } }) : null),
       isTags ? [hdr('Tag', 'name'), h('th', {}, 'Digest'), h('th', {}, 'Platform'), hdr('Size', 'size', 'num'), hdr('Created', 'created'), hdr('Updated', 'updated'), h('th', {}, 'State'), h('th', {})]
         : [h('th', {}, 'Digest'), h('th', {}, 'Tags'), h('th', {}, 'Platform'), h('th', { class: 'num' }, 'Size'), h('th', {}, 'Created'), h('th', {}, 'State'), h('th', {})])),
-      h('tbody', {}, rows.map(x => isTags ? tagRow(x, r) : manRow(x, r)))) : (S.loading ? null : h('div', { class: 'empty' }, S.filter ? 'No matches.' : 'No tags in this repository.')));
+      h('tbody', {}, rows.slice(0, S.show).map(x => isTags ? tagRow(x, r) : manRow(x, r)))) : (loaderBusy(isTags ? S.tagLoader : S.manLoader) ? null : h('div', { class: 'empty' }, S.filter ? 'No matches.' : 'Nothing here.')),
+    rows.length > S.show ? h('div', { class: 'row', style: 'justify-content:center' }, h('span', { class: 'muted' }, `Showing ${S.show.toLocaleString()} of ${rows.length.toLocaleString()}`), h('button', { class: 'btn', onclick: () => { S.show += SHOW_STEP; render(); } }, `Show ${SHOW_STEP} more`), h('button', { class: 'btn', onclick: () => { S.show = rows.length; render(); } }, 'Show all'), h('span', { class: 'muted' }, 'Use the filter to narrow down. Select-all and Smart select act on all matches, not just the visible rows.')) : null);
+}
+const partial = L => (L && L.state !== 'done' && L.state !== 'idle') ? '+' : '';
+const loaderBusy = L => !!L && (L.state === 'loading' || L.state === 'idle');
+function loaderBanner(L, noun) {
+  if (!L || L.state === 'done') return null;
+  if (L.state === 'loading' || L.state === 'idle') return h('div', { class: 'note', style: 'background:var(--accent-bg);color:var(--accent);display:flex;gap:10px;align-items:center' }, h('span', { class: 'spin' }), `Loaded ${L.n.toLocaleString()} ${noun} so far (newest first) — large repositories load in the background.`, h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: () => { L.state = 'stopped'; render(); } }, 'Stop'));
+  if (L.state === 'stopped') return h('div', { class: 'note' }, `Stopped: showing the first ${L.n.toLocaleString()} ${noun}. `, h('button', { class: 'link', onclick: () => runLoader(L) }, 'Load more'));
+  return h('div', { class: 'note err' }, `Loading stopped after ${L.n.toLocaleString()} ${noun}: ${L.err} `, h('button', { class: 'link', onclick: () => runLoader(L) }, 'Resume'));
+}
+function sizesBanner() {
+  const r = curReg(), L = S.tagLoader;
+  if (!r.capabilities.manifestListing || !L || L.state !== 'done' || S.manLoader) return null;
+  return h('div', { class: 'note' }, `Size and platform columns are not loaded for repositories above ${SIZES_AUTO_MAX.toLocaleString()} tags (it costs one extra API pass). `, h('button', { class: 'link', onclick: startManifests }, 'Load sizes & platforms'));
 }
 function platform(x) { return x.multiArch ? h('span', { class: 'badge' }, 'multi-arch') : (x.os || x.architecture) ? `${x.os || '?'}/${x.architecture || '?'}` : h('span', { class: 'muted' }, '—'); }
 function stateCell(x) { return h('span', {}, x.locked ? h('span', { class: 'badge lock', title: 'deleteEnabled/writeEnabled is false' }, '🔒 locked') : null, x.signed ? h('span', { class: 'badge good' }, 'signed') : null); }
@@ -236,6 +291,20 @@ function modal(title, body, foot) {
   return { close, el: ov };
 }
 
+// Big selections go in small sequential batches: each request stays short
+// (no proxy/ingress timeouts), the UI can show progress, and the server's
+// per-request item cap is never hit.
+const BATCH = 200;
+async function bulk(reg, repo, items, mode, dryRun, confirm, onProgress) {
+  const results = [], summary = {};
+  for (let i = 0; i < items.length; i += BATCH) {
+    const res = await api(`registries/${encodeURIComponent(reg)}/repositories/${segs(repo)}/bulk-delete`, { method: 'POST', body: { dryRun, confirm, items: items.slice(i, i + BATCH).map(x => ({ ...x, mode })) } });
+    results.push(...res.results); for (const [k, v] of Object.entries(res.summary || {})) summary[k] = (summary[k] || 0) + v;
+    if (onProgress) onProgress(Math.min(i + BATCH, items.length), items.length);
+  }
+  return { results, summary };
+}
+
 async function deleteDialog(mode) {
   const r = curReg(), repo = S.path, items = selItems(), canUntag = S.view === 'tags' && r.capabilities.deleteTagOnly;
   const state = { mode: S.view === 'tags' ? (canUntag ? 'untag' : 'manifest') : 'manifest', plan: null, busy: false };
@@ -245,7 +314,7 @@ async function deleteDialog(mode) {
   async function plan() {
     state.plan = null; bodyEl.replaceChildren(h('span', { class: 'spin' }), ' checking…'); goBtn.disabled = true;
     try {
-      const res = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(repo)}/bulk-delete`, { method: 'POST', body: { dryRun: true, items: items.map(i => ({ ...i, mode: state.mode })) } });
+      const res = await bulk(S.reg, repo, items, state.mode, true, '', (d, t) => bodyEl.replaceChildren(h('span', { class: 'spin' }), ` checking ${d.toLocaleString()} / ${t.toLocaleString()}…`));
       state.plan = res.results; paint();
     } catch (e) { bodyEl.replaceChildren(h('div', { class: 'note err' }, e.message)); }
   }
@@ -256,7 +325,7 @@ async function deleteDialog(mode) {
       S.view === 'tags' ? h('div', { class: 'row' }, h('label', {}, h('input', { type: 'radio', name: 'm', checked: state.mode === 'untag', disabled: !canUntag, onchange: () => { state.mode = 'untag'; plan(); } }), 'Untag only (keep manifest)'),
         h('label', {}, h('input', { type: 'radio', name: 'm', checked: state.mode === 'manifest', onchange: () => { state.mode = 'manifest'; plan(); } }), 'Delete manifest (removes all its tags)')) : null,
       !canUntag && S.view === 'tags' ? h('div', { class: 'muted' }, 'This registry type deletes by manifest digest only.') : null,
-      h('div', { class: 'list' }, ok.map(p => h('div', { class: 'mono' }, p.tag || p.digest))),
+      h('div', { class: 'list' }, ok.slice(0, 200).map(p => h('div', { class: 'mono' }, p.tag || p.digest)), ok.length > 200 ? h('div', { class: 'muted' }, `…and ${(ok.length - 200).toLocaleString()} more`) : null),
       collateral.length ? h('div', { class: 'note' }, `⚠ Also removes ${collateral.length} tag(s) that share these manifests but were not selected: ${collateral.slice(0, 12).join(', ')}${collateral.length > 12 ? '…' : ''}`) : null,
       skip.length ? h('div', { class: 'note' }, `${skip.length} will be skipped: `, skip.slice(0, 5).map(p => `${p.tag || shortDigest(p.digest)} (${p.error})`).join('; '), skip.length > 5 ? '…' : '') : null,
       need ? h('div', {}, h('div', { class: 'muted' }, 'Type ', h('b', {}, need), ' to confirm:'), typed) : null].filter(Boolean));
@@ -267,11 +336,11 @@ async function deleteDialog(mode) {
     (goBtn.onclick = async () => {
       goBtn.disabled = true; goBtn.textContent = 'Deleting…';
       try {
-        const res = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(repo)}/bulk-delete`, { method: 'POST', body: { items: items.map(i => ({ ...i, mode: state.mode })), confirm: r.requireConfirm ? typed.value : '' } });
+        const res = await bulk(S.reg, repo, items, state.mode, false, r.requireConfirm ? typed.value : '', (d, t) => { goBtn.textContent = `Deleting ${d.toLocaleString()} / ${t.toLocaleString()}…`; });
         close(); const s = res.summary; toast(`Deleted ${s.ok || 0}` + (s.skipped ? `, skipped ${s.skipped}` : '') + (s.failed ? `, failed ${s.failed}` : ''), !!s.failed);
         const bad = res.results.filter(x => x.status === 'failed'); if (bad.length) showFailures(bad);
-        S.sel = new Set(); S.mans = null; await loadRepo(true); loadTree(true);
-      } catch (e) { toast(e.message, true); goBtn.disabled = false; goBtn.textContent = 'Delete'; }
+        S.sel = new Set(); const v = S.view; loadRepo(); if (v === 'manifests') startManifests(); loadTree(true);
+      } catch (e) { toast(e.message + ' — some items may already be deleted; refreshing.', true); close(); S.sel = new Set(); loadRepo(); loadTree(true); }
     }, goBtn)]);
   plan();
 }
@@ -279,14 +348,18 @@ function showFailures(bad) { modal('Some deletions failed', h('div', { class: 'l
 
 async function doLock(locked) {
   try {
-    const res = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(S.path)}/lock`, { method: 'POST', body: { locked, items: selItems() } });
-    const bad = res.results.filter(x => x.status !== 'ok'); toast(`${locked ? 'Locked' : 'Unlocked'} ${res.results.length - bad.length}` + (bad.length ? `, ${bad.length} failed` : ''), !!bad.length);
-    if (bad.length) showFailures(bad); S.mans = null; await loadRepo(true);
+    const items = selItems(), results = [];
+    for (let i = 0; i < items.length; i += BATCH) {
+      const res = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(S.path)}/lock`, { method: 'POST', body: { locked, items: items.slice(i, i + BATCH) } });
+      results.push(...res.results);
+    }
+    const bad = results.filter(x => x.status !== 'ok'); toast(`${locked ? 'Locked' : 'Unlocked'} ${results.length - bad.length}` + (bad.length ? `, ${bad.length} failed` : ''), !!bad.length);
+    if (bad.length) showFailures(bad); { const v = S.view; loadRepo(); if (v === 'manifests') startManifests(); }
   } catch (e) { toast(e.message, true); }
 }
 
 function smartSelect() {
-  const isTags = S.view === 'tags'; const src = isTags ? S.tags : (S.mans || []);
+  const isTags = S.view === 'tags'; const src = isTags ? S.tags.map(enrich) : (S.mans || []); const L = isTags ? S.tagLoader : S.manLoader; const busy = loaderBusy(L);
   const o = h('input', { type: 'number', min: 0, placeholder: 'e.g. 30', style: 'width:90px' }), keep = h('input', { type: 'number', min: 0, placeholder: 'e.g. 10', style: 'width:90px' }), re = h('input', { type: 'text', placeholder: 'regex, e.g. ^pr-\\d+', style: 'width:210px' });
   const untag = h('input', { type: 'checkbox' }); const out = h('div', { class: 'muted' });
   const compute = () => {
@@ -300,10 +373,11 @@ function smartSelect() {
       && (!untag.checked || (!isTags && !x.tags.length))).filter(x => o.value !== '' || keep.value !== '' || re.value || untag.checked);
   };
   const upd = () => { const m = compute(); if (m) out.textContent = `${m.length} match (locked items are never selected)`; };
+  const warn = L && L.state !== 'done' ? h('div', { class: 'note' }, busy ? 'Still loading: stop the load first, or wait, so the matches are based on everything.' : `Based on the ${src.length.toLocaleString()} loaded so far only — the list is incomplete.`) : null;
   [o, keep, re].forEach(i => i.oninput = upd); untag.onchange = upd;
   modal('Smart select', h('div', {}, h('div', { class: 'row' }, 'Not updated in the last ', o, ' days'), h('div', { class: 'row' }, 'Always keep the newest ', keep), h('div', { class: 'row' }, 'Name matches ', re),
-    !isTags ? h('label', { class: 'row' }, untag, 'Untagged manifests only') : null, out, h('div', { class: 'muted' }, 'Conditions are combined with AND. Review the selection before deleting.')),
-    close => [h('button', { class: 'btn', onclick: close }, 'Cancel'), h('button', { class: 'btn primary', onclick: () => { const m = compute(); if (!m) return; S.sel = new Set(m.map(x => isTags ? x.name : x.digest)); close(); render(); } }, 'Select matches')]);
+    !isTags ? h('label', { class: 'row' }, untag, 'Untagged manifests only') : null, warn, out, h('div', { class: 'muted' }, 'Conditions are combined with AND. Review the selection before deleting.')),
+    close => [h('button', { class: 'btn', onclick: close }, 'Cancel'), h('button', { class: 'btn primary', disabled: busy, onclick: () => { const m = compute(); if (!m) return; S.sel = new Set(m.map(x => isTags ? x.name : x.digest)); close(); render(); } }, 'Select matches')]);
 }
 
 // ----- drawer -----

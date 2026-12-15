@@ -284,3 +284,50 @@ func escRepo(repo string) string {
 	}
 	return strings.Join(parts, "/")
 }
+
+// PageBudget bounds how long one page request may keep fetching upstream pages
+// to fill itself. Whatever was fetched is returned with a cursor to resume.
+var PageBudget = 8 * time.Second
+
+// pageLoop fetches successive Link-paginated pages starting at start until at
+// least limit items were handled or PageBudget elapsed. It returns the path of
+// the next page ("" at the end), which doubles as the client-facing cursor.
+func pageLoop[R any](ctx context.Context, c *Client, start string, limit int, handle func(R) int) (string, error) {
+	deadline := time.Now().Add(PageBudget)
+	total := 0
+	for next := start; next != ""; {
+		var r R
+		h, err := c.getJSON(ctx, next, &r)
+		if err != nil {
+			return "", err
+		}
+		total += handle(r)
+		next = nextLink(h)
+		if next != "" && (total >= limit || time.Now().After(deadline)) {
+			return next, nil
+		}
+	}
+	return "", nil
+}
+
+// resumePath validates a client-supplied cursor before it is used as an
+// upstream request path: it must stay inside the expected endpoint.
+func resumePath(cursor, prefix, first string) (string, error) {
+	if cursor == "" {
+		return first, nil
+	}
+	if !strings.HasPrefix(cursor, prefix) || strings.ContainsAny(cursor, " \t\r\n\\#") || len(cursor) > 2048 {
+		return "", &APIError{Status: 400, Message: "invalid cursor"}
+	}
+	return cursor, nil
+}
+
+func clampLimit(limit, def, max int) int {
+	if limit <= 0 {
+		return def
+	}
+	if limit > max {
+		return max
+	}
+	return limit
+}

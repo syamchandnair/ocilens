@@ -36,6 +36,9 @@ type fakeACR struct {
 	throttled bool // first _tags call returns 429
 	exchanges int
 	deleted   []string
+	perPage   int           // >0: paginate _tags with Link headers
+	delay     time.Duration // per _tags list page
+	listCalls int           // number of full-list _tags GETs
 }
 
 func jwt(exp time.Time) string {
@@ -100,14 +103,41 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ts := f.repos[repo]
 		switch r.Method {
 		case http.MethodGet:
+			if tag != "" { // single-tag lookup
+				for _, x := range ts {
+					if x.name == tag {
+						js(map[string]any{"tag": map[string]any{"name": x.name, "digest": x.digest, "createdTime": x.created, "lastUpdateTime": x.created,
+							"changeableAttributes": map[string]bool{"deleteEnabled": !x.locked, "writeEnabled": !x.locked}}})
+						return
+					}
+				}
+				w.WriteHeader(404)
+				return
+			}
+			f.listCalls++
+			if f.delay > 0 {
+				time.Sleep(f.delay)
+			}
 			if f.throttled {
 				f.throttled = false
 				w.Header().Set("Retry-After", "0")
 				w.WriteHeader(429)
 				return
 			}
+			start, end := 0, len(ts)
+			if last := r.URL.Query().Get("last"); last != "" {
+				for i, x := range ts {
+					if x.name == last {
+						start = i + 1
+					}
+				}
+			}
+			if f.perPage > 0 && start+f.perPage < end {
+				end = start + f.perPage
+				w.Header().Set("Link", fmt.Sprintf(`</acr/v1/%s/_tags?last=%s&n=100&orderby=timedesc>; rel="next"`, repo, url.QueryEscape(ts[end-1].name)))
+			}
 			var out []map[string]any
-			for _, t := range ts {
+			for _, t := range ts[start:end] {
 				out = append(out, map[string]any{"name": t.name, "digest": t.digest, "createdTime": t.created, "lastUpdateTime": t.created,
 					"changeableAttributes": map[string]bool{"deleteEnabled": !t.locked, "writeEnabled": !t.locked}})
 			}
@@ -136,6 +166,19 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			w.WriteHeader(200)
 		}
+	case strings.HasPrefix(path, "/acr/v1/") && strings.Contains(path, "/_manifests/"):
+		repo, dg, _ := strings.Cut(strings.TrimPrefix(path, "/acr/v1/"), "/_manifests/")
+		var tags []string
+		for _, x := range f.repos[repo] {
+			if x.digest == dg {
+				tags = append(tags, x.name)
+			}
+		}
+		if tags == nil {
+			w.WriteHeader(404)
+			return
+		}
+		js(map[string]any{"manifest": map[string]any{"digest": dg, "tags": tags, "changeableAttributes": map[string]bool{"deleteEnabled": true, "writeEnabled": true}}})
 	case strings.HasPrefix(path, "/acr/v1/") && strings.HasSuffix(path, "/_manifests"):
 		repo := strings.TrimSuffix(strings.TrimPrefix(path, "/acr/v1/"), "/_manifests")
 		seen := map[string]bool{}
@@ -252,13 +295,19 @@ func TestTreeTagsAndEntraAuth(t *testing.T) {
 		t.Fatalf("folders: %v", names)
 	}
 	// first _tags call is throttled with 429; client must retry transparently
-	code, out = call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/platform/api/tags?sort=name&order=asc", nil)
-	if code != 200 || out["total"].(float64) != 4 {
+	code, out = call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/platform/api/tags?limit=1000", nil)
+	if code != 200 || len(out["tags"].([]any)) != 4 || out["nextCursor"] != nil {
 		t.Fatalf("tags: %d %v", code, out)
 	}
-	first := out["tags"].([]any)[0].(map[string]any)
-	if first["name"] != "v1" || first["locked"] != true || first["size"].(float64) != 1000 || first["architecture"] != "amd64" {
-		t.Fatalf("tag meta not enriched: %v", first)
+	var sawLocked bool
+	for _, x := range out["tags"].([]any) {
+		m := x.(map[string]any)
+		if m["name"] == "v1" && m["locked"] == true {
+			sawLocked = true
+		}
+	}
+	if !sawLocked {
+		t.Fatalf("lock state missing: %v", out)
 	}
 	if e.f.exchanges != 1 {
 		t.Fatalf("expected the AAD->ACR exchange to be cached across scopes, got %d", e.f.exchanges)
@@ -392,5 +441,102 @@ func TestBasePathAndCSRF(t *testing.T) {
 	resp, _ = http.DefaultClient.Do(req)
 	if resp.StatusCode != 415 {
 		t.Fatalf("content-type: got %d", resp.StatusCode)
+	}
+}
+
+func collect(t *testing.T, e env, repo string, limit int) (pages int, names []string) {
+	t.Helper()
+	cursor := ""
+	for i := 0; i < 100; i++ {
+		u := e.ts.URL + "/api/v1/registries/prod/repositories/" + repo + "/tags?limit=" + fmt.Sprint(limit)
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		code, out := call(t, "GET", u, nil)
+		if code != 200 {
+			t.Fatalf("page: %d %v", code, out)
+		}
+		pages++
+		for _, x := range out["tags"].([]any) {
+			names = append(names, x.(map[string]any)["name"].(string))
+		}
+		next, _ := out["nextCursor"].(string)
+		if next == "" {
+			return
+		}
+		cursor = next
+	}
+	t.Fatal("cursor never ended")
+	return
+}
+
+func bigRepo(f *fakeACR, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < n; i++ {
+		f.repos["big"] = append(f.repos["big"], &fakeTag{fmt.Sprintf("t%03d", i), dg(byte('a' + i%6)), time.Now(), false})
+	}
+}
+
+func TestPagedTagsFollowCursor(t *testing.T) {
+	e := setup(t, false, false)
+	e.f.perPage = 2
+	pages, names := collect(t, e, "platform/api", 2)
+	if pages < 2 || len(names) != 4 {
+		t.Fatalf("pages=%d names=%v", pages, names)
+	}
+}
+
+// A slow upstream with many pages must not make one request run long: the
+// server returns what it has plus a cursor once PageBudget is spent.
+func TestPageBudgetBoundsRequestTime(t *testing.T) {
+	old := registry.PageBudget
+	registry.PageBudget = 150 * time.Millisecond
+	defer func() { registry.PageBudget = old }()
+	e := setup(t, false, false)
+	e.f.perPage, e.f.delay = 2, 60*time.Millisecond
+	bigRepo(e.f, 30)
+
+	start := time.Now()
+	_, out := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/big/tags?limit=1000", nil)
+	took := time.Since(start)
+	got, next := len(out["tags"].([]any)), out["nextCursor"]
+	if next == nil || got >= 30 || got == 0 {
+		t.Fatalf("expected a partial page with a cursor, got %d tags next=%v", got, next)
+	}
+	if took > 900*time.Millisecond {
+		t.Fatalf("a single page took %v; budget not enforced", took)
+	}
+	_, names := collect(t, e, "big", 1000)
+	if len(names) != 30 {
+		t.Fatalf("following cursors should reach all 30 tags, got %d", len(names))
+	}
+}
+
+func TestInvalidCursorRejected(t *testing.T) {
+	e := setup(t, false, false)
+	for _, c := range []string{"/etc/passwd", "/acr/v1/other/_tags?n=1", "x y"} {
+		code, _ := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/platform/api/tags?cursor="+url.QueryEscape(c), nil)
+		if code != 400 {
+			t.Errorf("cursor %q: expected 400, got %d", c, code)
+		}
+	}
+}
+
+// Delete pre-checks must use single-item lookups, never list the repository.
+func TestDeletePrecheckDoesNotListRepo(t *testing.T) {
+	e := setup(t, true, false)
+	bigRepo(e.f, 30)
+	e.f.mu.Lock()
+	e.f.listCalls = 0
+	e.f.mu.Unlock()
+	_, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/big/bulk-delete",
+		map[string]any{"dryRun": true, "items": []map[string]string{{"tag": "t000", "mode": "manifest"}, {"tag": "t001"}}})
+	r0 := out["results"].([]any)[0].(map[string]any)
+	if r0["status"] != "planned" || len(r0["collateralTags"].([]any)) == 0 {
+		t.Fatalf("dry run: %v", out)
+	}
+	if e.f.listCalls != 0 {
+		t.Fatalf("delete pre-check listed the repository %d time(s)", e.f.listCalls)
 	}
 }

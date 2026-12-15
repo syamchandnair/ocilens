@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
 	"sort"
@@ -61,9 +62,9 @@ func (s *Server) handleRepo(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case action == "tags" && r.Method == http.MethodGet:
-		s.listTags(w, r, id, repo)
+		s.listTags(w, r, g, repo)
 	case action == "manifests" && r.Method == http.MethodGet:
-		s.listManifests(w, r, id, g, repo)
+		s.listManifests(w, r, g, repo)
 	case action == "inspect" && r.Method == http.MethodGet:
 		s.inspect(w, r, g, repo, arg)
 	case action == "tag" && r.Method == http.MethodDelete:
@@ -78,70 +79,34 @@ func (s *Server) handleRepo(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) listTags(w http.ResponseWriter, r *http.Request, id, repo string) {
-	q := r.URL.Query()
-	tags, err := s.tagList(r.Context(), id, repo, q.Get("refresh") == "1")
-	if err != nil {
-		upstreamErr(w, err)
-		return
-	}
-	out := make([]registry.Tag, 0, len(tags))
-	needle := strings.ToLower(q.Get("q"))
-	for _, t := range tags {
-		if needle == "" || strings.Contains(strings.ToLower(t.Name), needle) || strings.HasPrefix(t.Digest, "sha256:"+needle) {
-			out = append(out, t)
-		}
-	}
-	sortKey, desc := q.Get("sort"), q.Get("order") != "asc"
-	ts := func(t *time.Time) int64 {
-		if t == nil {
-			return 0
-		}
-		return t.UnixNano()
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		var less, eq bool
-		switch sortKey {
-		case "name":
-			less, eq = a.Name < b.Name, a.Name == b.Name
-		case "size":
-			less, eq = a.Size < b.Size, a.Size == b.Size
-		case "created":
-			less, eq = ts(a.CreatedAt) < ts(b.CreatedAt), ts(a.CreatedAt) == ts(b.CreatedAt)
-		default:
-			less, eq = ts(a.UpdatedAt) < ts(b.UpdatedAt), ts(a.UpdatedAt) == ts(b.UpdatedAt)
-		}
-		if eq {
-			return false
-		}
-		return less != desc
-	})
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 2000 {
-		limit = 200
-	}
-	off, _ := strconv.Atoi(q.Get("cursor"))
-	if off < 0 || off > len(out) {
-		off = 0
-	}
-	end := min(off+limit, len(out))
-	next := ""
-	if end < len(out) {
-		next = strconv.Itoa(end)
-	}
-	writeJSON(w, 200, map[string]any{"tags": out[off:end], "total": len(out), "nextCursor": next})
+// pageParams reads limit/cursor. The cursor is opaque to clients and is
+// validated by the provider before use.
+func pageParams(r *http.Request) (int, string) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	return limit, r.URL.Query().Get("cursor")
 }
 
-func (s *Server) listManifests(w http.ResponseWriter, r *http.Request, id string, g *reg, repo string) {
-	m, err := s.mans.Get(r.Context(), cacheKey(id, repo), r.URL.Query().Get("refresh") == "1", func(c context.Context) ([]registry.ManifestInfo, error) {
-		return g.p.Manifests(c, repo)
-	})
+// listTags serves ONE bounded page (count- and time-limited). Clients follow
+// nextCursor; this keeps every request short however many tags a repository has,
+// so ingress / server timeouts are never hit.
+func (s *Server) listTags(w http.ResponseWriter, r *http.Request, g *reg, repo string) {
+	limit, cursor := pageParams(r)
+	pg, err := g.p.TagsPage(r.Context(), repo, cursor, limit)
 	if err != nil {
 		upstreamErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"manifests": m, "total": len(m)})
+	writeJSON(w, 200, pg)
+}
+
+func (s *Server) listManifests(w http.ResponseWriter, r *http.Request, g *reg, repo string) {
+	limit, cursor := pageParams(r)
+	pg, err := g.p.ManifestsPage(r.Context(), repo, cursor, limit)
+	if err != nil {
+		upstreamErr(w, err)
+		return
+	}
+	writeJSON(w, 200, pg)
 }
 
 func (s *Server) inspect(w http.ResponseWriter, r *http.Request, g *reg, repo, ref string) {
@@ -275,29 +240,97 @@ func summarize(m map[string]int) string {
 	return strings.Join(parts, " ")
 }
 
-// runDeletes resolves each item against fresh tag data (lock state, digest,
-// shared-manifest collateral) and then executes with a pool of 5 workers.
+// resolver answers "what is this tag/manifest right now" with O(1) upstream
+// lookups when the provider supports them, and only falls back to listing the
+// whole repository (once, lazily) when it does not. That keeps delete
+// pre-checks fast on repositories with enormous tag counts.
+type resolver struct {
+	s    *Server
+	ctx  context.Context
+	id   string
+	repo string
+	g    *reg
+
+	once      sync.Once
+	ferr      error
+	byName    map[string]registry.Tag
+	byDigest  map[string][]string
+	lockedMan map[string]bool
+}
+
+func (rs *resolver) full() {
+	rs.once.Do(func() {
+		tags, err := rs.s.tagList(rs.ctx, rs.id, rs.repo, true)
+		if err != nil {
+			rs.ferr = err
+			return
+		}
+		rs.byName, rs.byDigest, rs.lockedMan = map[string]registry.Tag{}, map[string][]string{}, map[string]bool{}
+		for _, t := range tags {
+			rs.byName[t.Name] = t
+			rs.byDigest[t.Digest] = append(rs.byDigest[t.Digest], t.Name)
+		}
+		if rs.g.p.Info().Capabilities.ManifestListing {
+			if ms, err := rs.g.p.Manifests(rs.ctx, rs.repo); err == nil {
+				for _, m := range ms {
+					rs.lockedMan[m.Digest] = m.Locked
+				}
+			}
+		}
+	})
+}
+
+func is404(err error) bool {
+	var ae *registry.APIError
+	return errors.As(err, &ae) && ae.Status == 404
+}
+
+// tag returns the current state of a tag; found=false if it no longer exists.
+func (rs *resolver) tag(name string) (t registry.Tag, found bool, err error) {
+	got, err := rs.g.p.LookupTag(rs.ctx, rs.repo, name)
+	switch {
+	case err == nil:
+		return *got, true, nil
+	case is404(err):
+		return t, false, nil
+	case !errors.Is(err, registry.ErrUnsupported):
+		return t, false, err
+	}
+	rs.full()
+	if rs.ferr != nil {
+		return t, false, rs.ferr
+	}
+	t, found = rs.byName[name]
+	return t, found, nil
+}
+
+// manifest returns the tags that point at a digest and whether it is locked.
+func (rs *resolver) manifest(digest string) (tags []string, locked bool, err error) {
+	m, err := rs.g.p.LookupManifest(rs.ctx, rs.repo, digest)
+	switch {
+	case err == nil:
+		return m.Tags, m.Locked, nil
+	case is404(err):
+		return nil, false, nil
+	case !errors.Is(err, registry.ErrUnsupported):
+		return nil, false, err
+	}
+	rs.full()
+	if rs.ferr != nil {
+		return nil, false, rs.ferr
+	}
+	return rs.byDigest[digest], rs.lockedMan[digest], nil
+}
+
+// runDeletes resolves each item against current registry state (lock state,
+// digest, shared-manifest collateral) and then executes with 5 workers.
 func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, items []item, dry bool) []result {
 	ctx := r.Context()
-	tags, terr := s.tagList(ctx, id, repo, true)
-	byName := map[string]registry.Tag{}
-	byDigest := map[string][]string{}
-	for _, t := range tags {
-		byName[t.Name] = t
-		byDigest[t.Digest] = append(byDigest[t.Digest], t.Name)
-	}
+	rs := &resolver{s: s, ctx: ctx, id: id, repo: repo, g: g}
 	selected := map[string]bool{}
 	for _, it := range items {
 		if it.Tag != "" {
 			selected[it.Tag] = true
-		}
-	}
-	lockedMan := map[string]bool{}
-	if g.p.Info().Capabilities.ManifestListing {
-		if ms, err := s.mans.Get(ctx, cacheKey(id, repo), true, func(c context.Context) ([]registry.ManifestInfo, error) { return g.p.Manifests(c, repo) }); err == nil {
-			for _, m := range ms {
-				lockedMan[m.Digest] = m.Locked
-			}
 		}
 	}
 
@@ -314,16 +347,15 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 			res := &out[i]
 			digest := it.Digest
 			if it.Tag != "" {
-				t, ok := byName[it.Tag]
-				if terr != nil {
-					res.Status, res.Error = "failed", "could not read current tags: "+terr.Error()
+				t, found, err := rs.tag(it.Tag)
+				switch {
+				case err != nil:
+					res.Status, res.Error = "failed", "could not read tag: "+err.Error()
 					return
-				}
-				if !ok {
+				case !found:
 					res.Status, res.Error = "skipped", "tag no longer exists"
 					return
-				}
-				if t.Locked {
+				case t.Locked:
 					res.Status, res.Error = "skipped", "tag is locked (deleteEnabled/writeEnabled is false)"
 					return
 				}
@@ -331,11 +363,16 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 			}
 			if it.Mode == "manifest" {
 				res.Digest = digest
-				if lockedMan[digest] {
+				tags, locked, err := rs.manifest(digest)
+				if err != nil {
+					res.Status, res.Error = "failed", "could not read manifest: "+err.Error()
+					return
+				}
+				if locked {
 					res.Status, res.Error = "skipped", "manifest is locked"
 					return
 				}
-				for _, n := range byDigest[digest] {
+				for _, n := range tags {
 					if !selected[n] {
 						res.CollateralTags = append(res.CollateralTags, n)
 					}

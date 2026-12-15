@@ -122,6 +122,19 @@ type HistoryEntry struct {
 	EmptyLayer bool   `json:"emptyLayer,omitempty"`
 }
 
+// TagPage / ManifestPage are one slice of a listing. Next is an opaque cursor;
+// empty means the end. Pages are bounded by item count and by a time budget so
+// a repository with huge numbers of tags never needs one long request.
+type TagPage struct {
+	Tags []Tag  `json:"tags"`
+	Next string `json:"nextCursor,omitempty"`
+}
+
+type ManifestPage struct {
+	Manifests []ManifestInfo `json:"manifests"`
+	Next      string         `json:"nextCursor,omitempty"`
+}
+
 // Target identifies a tag or a manifest. Exactly one of Tag / Digest is used.
 type Target struct {
 	Repository string `json:"repo"`
@@ -134,6 +147,13 @@ type Provider interface {
 	Info() Info
 	Ping(ctx context.Context) error
 	Repositories(ctx context.Context) ([]string, error)
+	// Paged listings (preferred for UIs).
+	TagsPage(ctx context.Context, repo, cursor string, limit int) (*TagPage, error)
+	ManifestsPage(ctx context.Context, repo, cursor string, limit int) (*ManifestPage, error) // ErrUnsupported if !ManifestListing
+	// Single-item lookups: O(1) regardless of repository size. ErrUnsupported means "list instead".
+	LookupTag(ctx context.Context, repo, tag string) (*Tag, error)
+	LookupManifest(ctx context.Context, repo, digest string) (*ManifestInfo, error)
+	// Full listings (follow every page; slow on huge repositories, used only as a fallback).
 	Tags(ctx context.Context, repo string) ([]Tag, error)
 	Manifests(ctx context.Context, repo string) ([]ManifestInfo, error) // ErrUnsupported if !ManifestListing
 	Manifest(ctx context.Context, repo, ref string) (*ManifestDetail, error)

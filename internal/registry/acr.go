@@ -26,8 +26,127 @@ func (a *ACR) Repositories(ctx context.Context) ([]string, error) {
 	return a.catalog(ctx, "/acr/v1/_catalog?n=1000")
 }
 
-// Tags lists tags with ACR metadata and joins size/platform data from the
-// manifest listing (best effort: a failure there only drops those columns).
+type acrTag struct {
+	Name           string      `json:"name"`
+	Digest         string      `json:"digest"`
+	CreatedTime    *time.Time  `json:"createdTime"`
+	LastUpdateTime *time.Time  `json:"lastUpdateTime"`
+	Signed         bool        `json:"signed"`
+	Attrs          *Attributes `json:"changeableAttributes"`
+}
+
+func (t acrTag) tag() Tag {
+	return Tag{Name: t.Name, Digest: t.Digest, CreatedAt: t.CreatedTime, UpdatedAt: t.LastUpdateTime,
+		Signed: t.Signed, Attrs: t.Attrs, Locked: t.Attrs.Locked()}
+}
+
+type acrManifest struct {
+	Digest         string      `json:"digest"`
+	MediaType      string      `json:"mediaType"`
+	ImageSize      int64       `json:"imageSize"`
+	Architecture   string      `json:"architecture"`
+	OS             string      `json:"os"`
+	CreatedTime    *time.Time  `json:"createdTime"`
+	LastUpdateTime *time.Time  `json:"lastUpdateTime"`
+	Tags           []string    `json:"tags"`
+	Attrs          *Attributes `json:"changeableAttributes"`
+}
+
+func (m acrManifest) info() ManifestInfo {
+	if m.Tags == nil {
+		m.Tags = []string{}
+	}
+	return ManifestInfo{Digest: m.Digest, MediaType: m.MediaType, Size: m.ImageSize, Architecture: m.Architecture, OS: m.OS,
+		CreatedAt: m.CreatedTime, UpdatedAt: m.LastUpdateTime, Tags: m.Tags, Attrs: m.Attrs, Locked: m.Attrs.Locked()}
+}
+
+// TagsPage returns newest-first tags. It keeps pulling ACR pages (100 each)
+// until `limit` tags are collected or PageBudget runs out, then hands back a
+// cursor, so no single request runs long however many tags the repo has.
+func (a *ACR) TagsPage(ctx context.Context, repo, cursor string, limit int) (*TagPage, error) {
+	limit = clampLimit(limit, 200, 1000)
+	prefix := "/acr/v1/" + escRepo(repo) + "/_tags?"
+	start, err := resumePath(cursor, prefix, prefix+"n=100&orderby=timedesc")
+	if err != nil {
+		return nil, err
+	}
+	page := &TagPage{Tags: []Tag{}}
+	page.Next, err = pageLoop(ctx, a.c, start, limit, func(r struct {
+		Tags []acrTag `json:"tags"`
+	}) int {
+		for _, t := range r.Tags {
+			page.Tags = append(page.Tags, t.tag())
+		}
+		return len(r.Tags)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+func (a *ACR) ManifestsPage(ctx context.Context, repo, cursor string, limit int) (*ManifestPage, error) {
+	limit = clampLimit(limit, 200, 1000)
+	prefix := "/acr/v1/" + escRepo(repo) + "/_manifests?"
+	start, err := resumePath(cursor, prefix, prefix+"n=100&orderby=timedesc")
+	if err != nil {
+		return nil, err
+	}
+	page := &ManifestPage{Manifests: []ManifestInfo{}}
+	page.Next, err = pageLoop(ctx, a.c, start, limit, func(r struct {
+		Manifests []acrManifest `json:"manifests"`
+	}) int {
+		for _, m := range r.Manifests {
+			page.Manifests = append(page.Manifests, m.info())
+		}
+		return len(r.Manifests)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+// LookupTag fetches one tag's metadata directly (GET .../_tags/{tag}).
+func (a *ACR) LookupTag(ctx context.Context, repo, tag string) (*Tag, error) {
+	var raw json.RawMessage
+	if _, err := a.c.getJSON(ctx, "/acr/v1/"+escRepo(repo)+"/_tags/"+url.PathEscape(tag), &raw); err != nil {
+		return nil, err
+	}
+	var w struct {
+		Tag *acrTag `json:"tag"`
+	}
+	t := acrTag{}
+	if json.Unmarshal(raw, &w) == nil && w.Tag != nil {
+		t = *w.Tag
+	} else if err := json.Unmarshal(raw, &t); err != nil {
+		return nil, err
+	}
+	out := t.tag()
+	return &out, nil
+}
+
+// LookupManifest fetches one manifest incl. the tags that point at it.
+func (a *ACR) LookupManifest(ctx context.Context, repo, digest string) (*ManifestInfo, error) {
+	var raw json.RawMessage
+	if _, err := a.c.getJSON(ctx, "/acr/v1/"+escRepo(repo)+"/_manifests/"+digest, &raw); err != nil {
+		return nil, err
+	}
+	var w struct {
+		Manifest *acrManifest `json:"manifest"`
+	}
+	m := acrManifest{}
+	if json.Unmarshal(raw, &w) == nil && w.Manifest != nil {
+		m = *w.Manifest
+	} else if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	out := m.info()
+	return &out, nil
+}
+
+// Tags follows every page (slow on huge repositories; fallback only) and joins
+// size/platform data from the manifest listing.
 func (a *ACR) Tags(ctx context.Context, repo string) ([]Tag, error) {
 	var (
 		wg   sync.WaitGroup
@@ -35,7 +154,7 @@ func (a *ACR) Tags(ctx context.Context, repo string) ([]Tag, error) {
 	)
 	wg.Add(1)
 	go func() { defer wg.Done(); mans, _ = a.Manifests(ctx, repo) }()
-	tags, err := a.rawTags(ctx, repo)
+	tags, err := allTags(ctx, a.TagsPage, repo)
 	wg.Wait()
 	if err != nil {
 		return nil, err
@@ -53,60 +172,18 @@ func (a *ACR) Tags(ctx context.Context, repo string) ([]Tag, error) {
 	return tags, nil
 }
 
-func (a *ACR) rawTags(ctx context.Context, repo string) ([]Tag, error) {
-	var out []Tag
-	for next, pages := "/acr/v1/"+escRepo(repo)+"/_tags?n=100&orderby=timedesc", 0; next != "" && pages < 10000; pages++ {
-		var r struct {
-			Tags []struct {
-				Name           string      `json:"name"`
-				Digest         string      `json:"digest"`
-				CreatedTime    *time.Time  `json:"createdTime"`
-				LastUpdateTime *time.Time  `json:"lastUpdateTime"`
-				Signed         bool        `json:"signed"`
-				Attrs          *Attributes `json:"changeableAttributes"`
-			} `json:"tags"`
-		}
-		h, err := a.c.getJSON(ctx, next, &r)
-		if err != nil {
-			return nil, err
-		}
-		for _, t := range r.Tags {
-			out = append(out, Tag{Name: t.Name, Digest: t.Digest, CreatedAt: t.CreatedTime, UpdatedAt: t.LastUpdateTime,
-				Signed: t.Signed, Attrs: t.Attrs, Locked: t.Attrs.Locked()})
-		}
-		next = nextLink(h)
-	}
-	return out, nil
-}
-
 func (a *ACR) Manifests(ctx context.Context, repo string) ([]ManifestInfo, error) {
 	out := []ManifestInfo{}
-	for next, pages := "/acr/v1/"+escRepo(repo)+"/_manifests?n=100&orderby=timedesc", 0; next != "" && pages < 10000; pages++ {
-		var r struct {
-			Manifests []struct {
-				Digest         string      `json:"digest"`
-				MediaType      string      `json:"mediaType"`
-				ImageSize      int64       `json:"imageSize"`
-				Architecture   string      `json:"architecture"`
-				OS             string      `json:"os"`
-				CreatedTime    *time.Time  `json:"createdTime"`
-				LastUpdateTime *time.Time  `json:"lastUpdateTime"`
-				Tags           []string    `json:"tags"`
-				Attrs          *Attributes `json:"changeableAttributes"`
-			} `json:"manifests"`
-		}
-		h, err := a.c.getJSON(ctx, next, &r)
+	for cursor, i := "", 0; i < 100000; i++ {
+		pg, err := a.ManifestsPage(ctx, repo, cursor, 1000)
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range r.Manifests {
-			if m.Tags == nil {
-				m.Tags = []string{}
-			}
-			out = append(out, ManifestInfo{Digest: m.Digest, MediaType: m.MediaType, Size: m.ImageSize, Architecture: m.Architecture,
-				OS: m.OS, CreatedAt: m.CreatedTime, UpdatedAt: m.LastUpdateTime, Tags: m.Tags, Attrs: m.Attrs, Locked: m.Attrs.Locked()})
+		out = append(out, pg.Manifests...)
+		if pg.Next == "" {
+			return out, nil
 		}
-		next = nextLink(h)
+		cursor = pg.Next
 	}
 	return out, nil
 }

@@ -57,8 +57,8 @@ client id, and set label `azure.workload.identity/use: "true"` **on the pod temp
 ## HTTP API (`${basePath}/api/v1`)
 
 `GET config/ui` · `GET search?q=` · `GET registries/{id}/tree[?q=&refresh=1]` ·
-`GET …/repositories/{repo}/tags[?sort=name|size|created|updated&order=&q=&limit=&cursor=]` ·
-`GET …/repositories/{repo}/manifests` (ACR) · `GET …/repositories/{repo}/inspect/{tag|digest}` ·
+`GET …/repositories/{repo}/tags[?limit=&cursor=]` · `GET …/repositories/{repo}/manifests[?limit=&cursor=]` (ACR) ·
+(listings are **paged**: follow `nextCursor` until it is absent) · `GET …/repositories/{repo}/inspect/{tag|digest}` ·
 `DELETE …/repositories/{repo}/tags/{tag}[?mode=untag|manifest&confirm=]` ·
 `POST …/repositories/{repo}/bulk-delete` `{items:[{tag|digest,mode}],dryRun,confirm}` (worker pool of 5) ·
 `POST …/repositories/{repo}/lock` `{items,locked}` · `GET /healthz` · `GET /readyz`.
@@ -73,8 +73,14 @@ Implement `registry.Provider` (`internal/registry/provider.go`), advertise what 
 
 ## Known limits
 
-* Repository/tag lists are loaded fully (following `Link` pagination) and cached for `cacheTTL`, then sorted/paged
-  by the server. Fine into the tens of thousands; not designed for million-tag repositories.
+* **Huge repositories.** Tag and manifest listings are paged: each request is bounded by item count (default 200–500)
+  and by a time budget (`registry.PageBudget`, 8s), then returns a cursor. The UI streams pages in (newest first,
+  with Stop/Resume), renders rows in chunks of 300, and sends bulk deletes/locks in batches of 200 with progress, so no
+  single request approaches a proxy/ingress timeout. Delete pre-checks use single-tag/manifest lookups instead of
+  listing the repository. Sort, filter and Smart select act on the tags loaded so far (Smart select waits for loading to
+  finish). Size/platform columns auto-load only for repositories up to 2,000 tags (one extra API pass otherwise
+  offered as a button). The repository *catalog* (folder tree) is still loaded in full and cached; tens of thousands of
+  repositories are fine, millions are not.
 * Generic OCI tag listing does one `HEAD` per tag (no timestamps/sizes — those need the ACR API).
 * The generic OCI provider is covered by shared client tests only; validate against your registry (Harbor, GHCR, `registry:2`) before relying on it.
 * ACR calls were tested against a faithful fake (bearer challenge, Entra exchange, Link pagination, 429 retry,

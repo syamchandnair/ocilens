@@ -163,7 +163,7 @@ func upstreamErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusNotImplemented, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		writeErr(w, http.StatusGatewayTimeout, "registry timed out")
-	case errors.As(err, &ae) && (ae.Status == 404 || ae.Status == 403 || ae.Status == 405 || ae.Status == 409):
+	case errors.As(err, &ae) && (ae.Status == 400 || ae.Status == 404 || ae.Status == 403 || ae.Status == 405 || ae.Status == 409):
 		writeErr(w, ae.Status, err.Error())
 	default:
 		writeErr(w, http.StatusBadGateway, err.Error())

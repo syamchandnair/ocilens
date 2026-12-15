@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,26 +58,38 @@ func (o *OCI) catalog(ctx context.Context, first string) ([]string, error) {
 	return all, nil
 }
 
-func (o *OCI) Tags(ctx context.Context, repo string) ([]Tag, error) {
-	var names []string
-	for next, pages := "/v2/"+escRepo(repo)+"/tags/list?n=1000", 0; next != "" && pages < 1000; pages++ {
-		var r struct {
-			Tags []string `json:"tags"`
+var tagCursor = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
+// TagsPage lists one page of tags using the standard n/last parameters and
+// resolves each tag's digest with HEAD requests (bounded concurrency). The
+// cursor is the last tag name of the previous page.
+func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*TagPage, error) {
+	limit = clampLimit(limit, 200, 300) // each tag costs one HEAD; keep pages quick
+	p := "/v2/" + escRepo(repo) + "/tags/list?n=" + strconv.Itoa(limit)
+	if cursor != "" {
+		if !tagCursor.MatchString(cursor) {
+			return nil, &APIError{Status: 400, Message: "invalid cursor"}
 		}
-		h, err := o.c.getJSON(ctx, next, &r)
-		if err != nil {
-			return nil, err
-		}
-		names = append(names, r.Tags...)
-		next = nextLink(h)
+		p += "&last=" + url.QueryEscape(cursor)
 	}
-	tags := make([]Tag, len(names))
+	var r struct {
+		Tags []string `json:"tags"`
+	}
+	if _, err := o.c.getJSON(ctx, p, &r); err != nil {
+		return nil, err
+	}
+	names := r.Tags
+	more := len(names) >= limit
+	if len(names) > limit { // registry ignored n
+		names, more = names[:limit], true
+	}
+	page := &TagPage{Tags: make([]Tag, len(names))}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	var firstErr error
 	var mu sync.Mutex
 	for i, n := range names {
-		tags[i].Name = n
+		page.Tags[i].Name = n
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(i int, n string) {
@@ -89,15 +104,53 @@ func (o *OCI) Tags(ctx context.Context, repo string) ([]Tag, error) {
 				mu.Unlock()
 				return
 			}
-			tags[i].Digest = d
+			page.Tags[i].Digest = d
 		}(i, n)
 	}
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
-	return tags, nil
+	if more && len(names) > 0 {
+		page.Next = names[len(names)-1]
+	}
+	return page, nil
+}
+
+func (o *OCI) Tags(ctx context.Context, repo string) ([]Tag, error) {
+	return allTags(ctx, o.TagsPage, repo)
+}
+
+func allTags(ctx context.Context, page func(context.Context, string, string, int) (*TagPage, error), repo string) ([]Tag, error) {
+	var out []Tag
+	for cursor, i := "", 0; i < 100000; i++ {
+		pg, err := page(ctx, repo, cursor, 1000)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pg.Tags...)
+		if pg.Next == "" {
+			return out, nil
+		}
+		cursor = pg.Next
+	}
+	return out, nil
+}
+
+func (o *OCI) LookupTag(ctx context.Context, repo, tag string) (*Tag, error) {
+	d, err := o.headDigest(ctx, repo, tag)
+	if err != nil {
+		return nil, err
+	}
+	return &Tag{Name: tag, Digest: d}, nil
+}
+
+func (o *OCI) LookupManifest(ctx context.Context, repo, digest string) (*ManifestInfo, error) {
+	return nil, ErrUnsupported
+}
+
+func (o *OCI) ManifestsPage(ctx context.Context, repo, cursor string, limit int) (*ManifestPage, error) {
+	return nil, ErrUnsupported
 }
 
 func (o *OCI) headDigest(ctx context.Context, repo, ref string) (string, error) {
