@@ -39,7 +39,7 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
   sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
-  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0 };
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null };
 const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const curReg = () => S.cfg.registries.find(r => r.id === S.reg);
@@ -71,10 +71,14 @@ async function copy(text) { try { await navigator.clipboard.writeText(text); toa
 // ---------- routing ----------
 function go(reg, path) { const hash = '#/' + encodeURIComponent(reg) + (path ? '/' + segs(path) : ''); if (location.hash === hash) route(); else location.hash = hash; }
 async function route() {
-  const parts = decodeURIComponent(location.hash.replace(/^#\/?/, '')).split('/');
-  const reg = parts.shift() || (S.cfg.registries[0] && S.cfg.registries[0].id);
+  clearTimeout(S.statsTimer); S.statsTimer = null;
+  const raw = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+  if (!raw) { S.home = true; S.reg = null; S.path = ''; S.drawer = null; S.loadToken++; render(); loadStats(); return; }
+  S.home = false;
+  const parts = raw.split('/');
+  const reg = parts.shift();
   const path = parts.join('/');
-  if (!reg) return render();
+  if (!S.cfg.registries.some(r => r.id === reg)) { location.hash = '#/'; return; }
   if (reg !== S.reg || !S.tree) { S.reg = reg; S.tree = null; S.expanded = new Set(); await loadTree(); }
   S.path = path; S.sel = new Set(); S.tags = []; S.mans = null; S.manMap = {}; S.view = 'tags'; S.filter = ''; S.drawer = null; S.show = SHOW_STEP; S.loadToken++; S.tagLoader = S.manLoader = null;
   expandTo(path); render();
@@ -141,11 +145,11 @@ function render() {
 
 function topbar() {
   const r = S.reg && curReg();
-  const sel = h('select', { id: 'regsel', title: 'Switch registry', onchange: e => go(e.target.value, '') },
-    S.cfg.registries.map(x => h('option', { value: x.id, selected: x.id === S.reg }, x.name)));
+  const sel = h('select', { id: 'regsel', title: 'Switch registry', onchange: e => { if (e.target.value) go(e.target.value, ''); else location.hash = '#/'; } },
+    [h('option', { value: '', selected: !S.reg }, 'All registries (overview)')].concat(S.cfg.registries.map(x => h('option', { value: x.id, selected: x.id === S.reg }, x.name))));
   const search = h('div', { class: 'search-wrap' }, h('input', { id: 'gsearch', type: 'search', placeholder: 'Search repositories in all registries…', oninput: debounce(globalSearch, 250) }), h('div', { id: 'gresults', class: 'dropdown', hidden: true }));
   return h('div', { class: 'top' },
-    h('div', { class: 'brand' }, h('img', { src: 'favicon.svg', alt: '' }), S.cfg.title),
+    h('a', { class: 'brand', href: '#/', title: 'Overview' }, h('img', { src: 'favicon.svg', alt: '' }), S.cfg.title),
     sel, r ? h('span', { class: 'badge ' + (r.allowDelete ? 'rw' : 'ro'), title: r.allowDelete ? 'Deletes are enabled for this registry' : 'Deletes are disabled by server config' }, r.allowDelete ? 'READ-WRITE' : 'READ-ONLY') : null,
     r && r.requireConfirm ? h('span', { class: 'badge', title: 'Typed confirmation required before deleting' }, 'CONFIRM') : null,
     r ? h('span', { class: 'badge' }, r.type.toUpperCase()) : null,
@@ -156,6 +160,10 @@ function topbar() {
 function toggleTheme() { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; localStorage.setItem('theme', t); }
 
 function sidebar() {
+  if (S.home) return h('div', { class: 'side' },
+    h('div', { class: 'tree-row sel' }, h('span', { class: 'chev' }), icon('folder'), h('span', { class: 'name' }, 'Overview')),
+    h('div', { class: 'muted', style: 'padding:10px 16px 4px;font-size:12px;text-transform:uppercase;letter-spacing:.04em' }, 'Registries'),
+    S.cfg.registries.map(r => h('div', { class: 'tree-row', onclick: () => go(r.id, ''), title: r.host }, h('span', { class: 'chev' }), icon('box'), h('span', { class: 'name' }, r.name), h('span', { class: 'badge ' + (r.allowDelete ? 'rw' : 'ro') }, r.allowDelete ? 'RW' : 'RO'))));
   const filt = h('div', { style: 'padding:0 10px 8px' }, h('input', { id: 'tfilter', type: 'search', style: 'width:100%', placeholder: 'Filter folders…', value: S.treeFilter, oninput: e => { S.treeFilter = e.target.value; render(); } }));
   const rows = [];
   const f = S.treeFilter.toLowerCase();
@@ -185,6 +193,7 @@ function crumbs() {
 }
 
 function content() {
+  if (S.home) return dashboard();
   if (!S.reg) return h('div', { class: 'empty' }, 'No registries configured.');
   if (S.error && !S.tree) return h('div', {}, crumbs(), h('div', { class: 'note err' }, S.error));
   const n = findNode(S.path);
@@ -430,6 +439,82 @@ function drawer() {
 }
 function cleanStep(s) { return s.replace(/^\/bin\/sh -c #\(nop\)\s*/, '').replace(/^\/bin\/sh -c /, 'RUN ').replace(/\s+/g, ' ').slice(0, 400); }
 
+// ----- overview dashboard -----
+async function loadStats() {
+  try { S.stats = await api('stats'); S.statsErr = null; } catch (e) { S.statsErr = e.message; }
+  if (!S.home) return;
+  render();
+  if (S.stats && S.stats.totals.collecting > 0) { clearTimeout(S.statsTimer); S.statsTimer = setTimeout(loadStats, 2000); }  // poll only while collecting
+}
+async function refreshStats(registry) {
+  try { S.stats = await api('stats/refresh', { method: 'POST', body: registry ? { registry } : undefined }); render(); clearTimeout(S.statsTimer); S.statsTimer = setTimeout(loadStats, 800); }
+  catch (e) { toast(e.message, true); }
+}
+const num = n => (n || 0).toLocaleString();
+const AGE_COLORS = ['var(--a0)', 'var(--a1)', 'var(--a2)', 'var(--a3)', 'var(--a4)', 'var(--a5)'];
+
+function kpi(label, value, sub, tone) {
+  return h('div', { class: 'kpi' + (tone ? ' ' + tone : '') }, h('div', { class: 'kpi-label' }, label), h('div', { class: 'kpi-value' }, value), sub ? h('div', { class: 'kpi-sub' }, sub) : null);
+}
+function ageBar(age, labels) {
+  const total = age.reduce((a, b) => a + b, 0);
+  if (!total) return h('div', { class: 'agebar empty' }, h('span', { class: 'muted' }, 'no data'));
+  return h('div', { class: 'agebar', role: 'img', 'aria-label': 'Repositories by age of last update: ' + age.map((n, i) => `${labels[i]}: ${n}`).join(', ') },
+    age.map((n, i) => n ? h('span', { style: `flex:${n};background:${AGE_COLORS[i]}`, title: `${labels[i]}: ${num(n)} repositories` }) : null));
+}
+function repoTable(title, hint, rows, cols) {
+  return h('div', { class: 'panel' }, h('h3', {}, title), hint ? h('div', { class: 'muted', style: 'margin:-4px 0 8px;font-size:12.5px' }, hint) : null,
+    rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Repository'), cols.map(c => h('th', { class: c.num ? 'num' : '' }, c.label)))),
+      h('tbody', {}, rows.map(r => h('tr', {}, h('td', {}, h('span', { class: 'badge' }, regName(r.registry)), ' ', h('button', { class: 'link', title: r.repo, onclick: () => { expandTo(r.repo); go(r.registry, r.repo); } }, r.repo)),
+        cols.map(c => h('td', { class: c.num ? 'num' : '' }, c.cell(r))))))) : h('div', { class: 'muted', style: 'padding:8px 0' }, 'Nothing to show.'));
+}
+const regName = id => (S.cfg.registries.find(r => r.id === id) || { name: id }).name;
+
+function regCard(st) {
+  const busy = st.state === 'collecting', pct = st.total ? Math.round(100 * st.done / st.total) : 0;
+  return h('div', { class: 'card' },
+    h('div', { class: 'card-head' }, h('div', {}, h('b', {}, st.name), h('div', { class: 'muted mono' }, st.host)),
+      h('div', { style: 'display:flex;gap:6px;align-items:center' }, h('span', { class: 'badge' }, st.type.toUpperCase()), h('span', { class: 'badge ' + (st.allowDelete ? 'rw' : 'ro') }, st.allowDelete ? 'READ-WRITE' : 'READ-ONLY'))),
+    st.state === 'error' ? h('div', { class: 'note err' }, st.error) : null,
+    h('div', { class: 'card-nums' },
+      h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || (st.state === 'error' && !st.repos) ? '—' : num(st.repos || st.total)), h('div', { class: 'muted' }, 'repositories')),
+      st.detail ? [h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.tags ? '—' : num(st.tags)), h('div', { class: 'muted' }, 'tags')),
+        h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.manifests ? '—' : num(st.manifests)), h('div', { class: 'muted' }, 'manifests'))] : null),
+    !st.detail ? h('div', { class: 'muted', style: 'font-size:12.5px' }, 'Generic OCI registries expose repository names only; tag and manifest counts need ACR.') : null,
+    busy ? h('div', {}, h('div', { class: 'progress' }, h('span', { style: `width:${pct}%` })), h('div', { class: 'muted', style: 'font-size:12.5px' }, st.total ? `Reading repositories ${num(st.done)} / ${num(st.total)}` : 'Listing repositories…')) : null,
+    st.detail && st.state === 'done' ? [ageBar(st.age, S.stats.ageLabels), h('div', { class: 'muted', style: 'font-size:12.5px' }, `${num(st.staleRepos)} stale (no update in ${S.stats.staleDays}+ days)`, st.failed ? ` · ${num(st.failed)} repositories unreadable` : '')] : null,
+    h('div', { class: 'card-foot' }, h('span', { class: 'muted', style: 'font-size:12.5px' }, st.collectedAt ? 'Updated ' : st.state === 'idle' ? 'Not collected yet' : '', st.collectedAt ? when(st.collectedAt) : null),
+      h('div', { class: 'spacer' }), h('button', { class: 'btn ghost', disabled: busy, onclick: () => refreshStats(st.id) }, icon('refresh'), 'Refresh'), h('button', { class: 'btn', onclick: () => go(st.id, '') }, 'Open')));
+}
+
+function dashboard() {
+  const st = S.stats;
+  if (!st) return S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : h('div', { class: 'muted' }, h('span', { class: 'spin' }), ' Loading overview…');
+  const t = st.totals, busy = t.collecting > 0;
+  const anyIdle = st.registries.some(r => r.state === 'idle');
+  return h('div', {},
+    h('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, h('h1', { style: 'margin:0' }, 'Overview'), h('span', { class: 'muted' }, `${t.registries} registr${t.registries === 1 ? 'y' : 'ies'}`),
+      h('div', { class: 'spacer' }), busy ? h('span', { class: 'muted' }, h('span', { class: 'spin' }), ` collecting ${t.collecting} of ${t.registries}…`) : null,
+      h('button', { class: 'btn', disabled: busy, onclick: () => refreshStats() }, icon('refresh'), anyIdle && st.mode === 'manual' ? 'Collect statistics' : 'Refresh all')),
+    st.mode === 'manual' && anyIdle ? h('div', { class: 'note' }, 'Statistics collection is set to manual (server.stats: manual). Press “Collect statistics” to read the registries.') : null,
+    S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : null,
+    t.errors ? h('div', { class: 'note err' }, `${t.errors} registr${t.errors === 1 ? 'y' : 'ies'} could not be read. Details are on the cards below.`) : null,
+    h('div', { class: 'kpis' },
+      kpi('Registries', num(t.registries), `${t.writable} writable · ${t.registries - t.writable} read-only`),
+      kpi('Repositories', num(t.repos)), kpi('Tags', num(t.tags)), kpi('Manifests', num(t.manifests)),
+      kpi(`Stale repositories`, num(t.staleRepos), `no update in ${st.staleDays}+ days`, t.staleRepos ? 'warn' : '')),
+    busy ? h('div', { class: 'muted', style: 'margin:-4px 0 10px;font-size:12.5px' }, 'Totals are partial until every registry finishes.') : null,
+    h('div', { class: 'cards' }, st.registries.map(regCard)),
+    t.age.some(n => n) ? h('div', { class: 'panel' }, h('h3', {}, 'Repository activity by age of last update'),
+      h('div', { class: 'agerow' }, h('span', { class: 'agelabel' }, 'All registries'), ageBar(t.age, st.ageLabels), h('span', { class: 'muted num' }, num(t.age.reduce((a, b) => a + b, 0)))),
+      st.registries.filter(r => r.detail && r.state === 'done').map(r => h('div', { class: 'agerow' }, h('span', { class: 'agelabel', title: r.name }, r.name), ageBar(r.age, st.ageLabels), h('span', { class: 'muted num' }, num(r.age.reduce((a, b) => a + b, 0))))),
+      h('div', { class: 'legend' }, st.ageLabels.map((l, i) => h('span', {}, h('i', { style: `background:${AGE_COLORS[i]}` }), `${l} (${num(t.age[i])})`)))) : null,
+    h('div', { class: 'two' },
+      repoTable('Largest repositories', 'by number of tags', st.top, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Updated', cell: r => when(r.updatedAt) }]),
+      repoTable('Recently updated', 'latest pushes across all registries', st.recent, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Updated', cell: r => when(r.updatedAt) }])),
+    repoTable('Cleanup candidates', `repositories not updated in ${st.staleDays}+ days, oldest first`, st.stale, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Last update', cell: r => when(r.updatedAt) }]));
+}
+
 // ----- global search -----
 async function globalSearch(e) {
   const box = $('#gresults'), q = e.target.value.trim();
@@ -451,6 +536,5 @@ function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTi
   try { S.cfg = await api('config/ui'); } catch (e) { $('#app').textContent = 'Failed to load configuration: ' + e.message; return; }
   document.title = S.cfg.title;
   window.addEventListener('hashchange', route);
-  if (!location.hash && S.cfg.registries.length) history.replaceState(null, '', '#/' + encodeURIComponent(S.cfg.registries[0].id));
   route();
 })();

@@ -6,6 +6,9 @@ server:
   readTimeout: 15s
   writeTimeout: 120s
   title: Stowage
+  stats: auto            # overview dashboard: auto | manual (manual = only when you press Refresh)
+  statsTTL: 15m          # auto mode: re-collect after this long (and after deletes/locks)
+  statsConcurrency: 8    # parallel per-repository lookups per registry
 
 # Inbound auth (who may use the UI): none | basic | proxy
 #  - proxy trusts an identity header set by oauth2-proxy / Ingress auth. Only use it when

@@ -1,5 +1,5 @@
-:root{--bg:#f6f7f9;--panel:#fff;--panel2:#f0f2f5;--text:#1b2230;--muted:#667085;--line:#e3e6eb;--accent:#2563eb;--accent-bg:#e8f0fe;--danger:#d92d20;--danger-bg:#fdecea;--ok:#12805c;--warn:#b54708;--warn-bg:#fff4e0;--shadow:0 8px 30px rgba(16,24,40,.18);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-:root[data-theme=dark]{--bg:#0f131a;--panel:#171c26;--panel2:#1f2632;--text:#e6e9ef;--muted:#8d97a8;--line:#2a3242;--accent:#6ea0ff;--accent-bg:#1c2a47;--danger:#ff6b60;--danger-bg:#3a1b1a;--ok:#4cd0a0;--warn:#f5b04c;--warn-bg:#3b2d12;--shadow:0 8px 30px rgba(0,0,0,.5)}
+:root{--a0:#2563eb;--a1:#5b8def;--a2:#9db9f5;--a3:#c9d3e6;--a4:#f0b45a;--a5:#e0584c;--bg:#f6f7f9;--panel:#fff;--panel2:#f0f2f5;--text:#1b2230;--muted:#667085;--line:#e3e6eb;--accent:#2563eb;--accent-bg:#e8f0fe;--danger:#d92d20;--danger-bg:#fdecea;--ok:#12805c;--warn:#b54708;--warn-bg:#fff4e0;--shadow:0 8px 30px rgba(16,24,40,.18);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+:root[data-theme=dark]{--a0:#6ea0ff;--a1:#5583d6;--a2:#3f65a8;--a3:#4a5568;--a4:#d9993a;--a5:#ef6b60;--bg:#0f131a;--panel:#171c26;--panel2:#1f2632;--text:#e6e9ef;--muted:#8d97a8;--line:#2a3242;--accent:#6ea0ff;--accent-bg:#1c2a47;--danger:#ff6b60;--danger-bg:#3a1b1a;--ok:#4cd0a0;--warn:#f5b04c;--warn-bg:#3b2d12;--shadow:0 8px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
 body{font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
 button,input,select{font:inherit;color:inherit}
@@ -56,3 +56,21 @@ pre.raw{background:var(--panel2);border:1px solid var(--line);border-radius:7px;
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}.row label{display:flex;align-items:center;gap:6px}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s .7s linear infinite}@keyframes s{to{transform:rotate(360deg)}}
 @media (max-width:800px){.main{grid-template-columns:1fr}.side{display:none}}
+
+a.brand{color:inherit;text-decoration:none}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpi-label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}.kpi-value{font-size:28px;font-weight:700;line-height:1.2;margin-top:2px}.kpi-sub{color:var(--muted);font-size:12.5px}
+.kpi.warn .kpi-value{color:var(--warn)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.card-head{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.card-nums{display:flex;gap:22px}.card-nums .n{font-size:22px;font-weight:700}
+.card-foot{display:flex;align-items:center;gap:6px;margin-top:auto;border-top:1px solid var(--line);padding-top:8px}
+.progress{height:6px;background:var(--panel2);border-radius:99px;overflow:hidden;margin-bottom:4px}.progress span{display:block;height:100%;background:var(--accent);transition:width .3s}
+.agebar{display:flex;height:12px;border-radius:99px;overflow:hidden;background:var(--panel2);min-width:60px;flex:1}.agebar span{min-width:3px}.agebar.empty{align-items:center;padding:0 8px;font-size:11px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px;min-width:0}.panel h3{margin:0 0 8px;font-size:15px}.panel table{border:none}
+.agerow{display:flex;align-items:center;gap:12px;margin:8px 0}.agelabel{width:170px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.agerow .num{width:60px;text-align:right}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;font-size:12.5px;color:var(--muted)}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px}
+.panel td.num,.panel td:last-child{white-space:nowrap}

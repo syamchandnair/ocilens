@@ -40,6 +40,7 @@ type Server struct {
 	tags   *cache.Cache[[]registry.Tag]
 	mans   *cache.Cache[[]registry.ManifestInfo]
 	health *cache.Cache[map[string]string]
+	stats  *statsStore
 }
 
 func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
@@ -55,6 +56,7 @@ func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
 		s.regs[rc.ID] = &reg{p: providers[rc.ID], allowDelete: rc.AllowDelete, requireConfirm: rc.RequireConfirm}
 		s.order = append(s.order, rc.ID)
 	}
+	s.initStats()
 	return s
 }
 
@@ -65,6 +67,8 @@ func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/config/ui", s.handleUIConfig)
 	api.HandleFunc("GET /api/v1/search", s.handleSearch)
+	api.HandleFunc("GET /api/v1/stats", s.handleStats)
+	api.HandleFunc("POST /api/v1/stats/refresh", s.handleStatsRefresh)
 	api.HandleFunc("GET /api/v1/registries/{reg}/tree", s.handleTree)
 	api.HandleFunc("/api/v1/registries/{reg}/repositories/{rest...}", s.handleRepo)
 	api.HandleFunc("/", s.handleStatic)
@@ -221,6 +225,7 @@ func (s *Server) invalidate(id, repo string) {
 	s.tags.InvalidatePrefix(cacheKey(id, repo))
 	s.mans.InvalidatePrefix(cacheKey(id, repo))
 	s.repos.InvalidatePrefix(cacheKey(id))
+	s.markStatsDirty(id)
 }
 
 // ---- handlers: config / tree / search ----------------------------------

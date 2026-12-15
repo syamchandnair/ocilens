@@ -145,6 +145,10 @@ func (o *OCI) LookupTag(ctx context.Context, repo, tag string) (*Tag, error) {
 	return &Tag{Name: tag, Digest: d}, nil
 }
 
+func (o *OCI) RepoStats(ctx context.Context, repo string) (*RepoStats, error) {
+	return nil, ErrUnsupported
+}
+
 func (o *OCI) LookupManifest(ctx context.Context, repo, digest string) (*ManifestInfo, error) {
 	return nil, ErrUnsupported
 }

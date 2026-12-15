@@ -24,6 +24,9 @@ type Server struct {
 	WriteTimeout time.Duration `yaml:"writeTimeout"`
 	CacheTTL     time.Duration `yaml:"cacheTTL"`
 	Title        string        `yaml:"title"`
+	Stats        string        `yaml:"stats"`            // auto (default) | manual
+	StatsTTL     time.Duration `yaml:"statsTTL"`         // how long dashboard numbers stay fresh (auto mode)
+	StatsWorkers int           `yaml:"statsConcurrency"` // parallel per-repository lookups per registry
 }
 
 type Auth struct {
@@ -130,6 +133,19 @@ func (c *Config) normalize() error {
 	}
 	if s.CacheTTL == 0 {
 		s.CacheTTL = 30 * time.Second
+	}
+	switch s.Stats {
+	case "":
+		s.Stats = "auto"
+	case "auto", "manual":
+	default:
+		return fmt.Errorf("server.stats %q is not auto|manual", s.Stats)
+	}
+	if s.StatsTTL == 0 {
+		s.StatsTTL = 15 * time.Minute
+	}
+	if s.StatsWorkers <= 0 || s.StatsWorkers > 32 {
+		s.StatsWorkers = 8
 	}
 	if s.Title == "" {
 		s.Title = "Stowage"

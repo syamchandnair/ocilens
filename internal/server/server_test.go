@@ -209,6 +209,22 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.repos[repo] = keep
 		f.deleted = append(f.deleted, repo+"@"+dg)
 		w.WriteHeader(202)
+	case strings.HasPrefix(path, "/acr/v1/") && r.Method == http.MethodGet && !strings.Contains(strings.TrimPrefix(path, "/acr/v1/"), "/_"):
+		repo := strings.TrimPrefix(path, "/acr/v1/")
+		ts, ok := f.repos[repo]
+		if !ok {
+			w.WriteHeader(404)
+			return
+		}
+		digests := map[string]bool{}
+		var newest time.Time
+		for _, x := range ts {
+			digests[x.digest] = true
+			if x.created.After(newest) {
+				newest = x.created
+			}
+		}
+		js(map[string]any{"imageName": repo, "tagCount": len(ts), "manifestCount": len(digests), "createdTime": newest, "lastUpdateTime": newest})
 	default:
 		http.NotFound(w, r)
 	}
@@ -538,5 +554,121 @@ func TestDeletePrecheckDoesNotListRepo(t *testing.T) {
 	}
 	if e.f.listCalls != 0 {
 		t.Fatalf("delete pre-check listed the repository %d time(s)", e.f.listCalls)
+	}
+}
+
+func waitStats(t *testing.T, base string) map[string]any {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		_, out := call(t, "GET", base+"/api/v1/stats", nil)
+		if out["totals"].(map[string]any)["collecting"].(float64) == 0 {
+			return out
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("stats never finished")
+	return nil
+}
+
+func TestDashboardStatsAcrossRegistries(t *testing.T) {
+	now := time.Now()
+	f := &fakeACR{repos: map[string][]*fakeTag{
+		"platform/api":   {{"v3", dg('c'), now.Add(-time.Hour), false}, {"v2", dg('b'), now.Add(-48 * time.Hour), false}, {"v2-alias", dg('b'), now.Add(-48 * time.Hour), false}},
+		"platform/web":   {{"latest", dg('d'), now.Add(-10 * 24 * time.Hour), false}},
+		"legacy/tool":    {{"1.0", dg('e'), now.Add(-400 * 24 * time.Hour), false}, {"0.9", dg('f'), now.Add(-500 * 24 * time.Hour), false}},
+		"legacy/ancient": {{"x", dg('1'), now.Add(-900 * 24 * time.Hour), false}},
+	}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	auth := &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"}
+	acr := registry.NewACR(registry.Info{ID: "prod", Name: "Prod", Host: u.Host}, registry.NewClient(u, up.Client(), auth))
+	plain := registry.NewOCI(registry.Info{ID: "plain", Name: "Plain", Host: u.Host}, registry.NewClient(u, up.Client(), auth))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "auto", StatsTTL: time.Hour, StatsWorkers: 3},
+		Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "prod", AllowDelete: true}, {ID: "plain"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"prod": acr, "plain": plain}).Handler())
+	defer s.Close()
+
+	out := waitStats(t, s.URL)
+	tot := out["totals"].(map[string]any)
+	// ACR: 4 repos, 7 tags, 6 manifests (v2/v2-alias share one); OCI contributes repos only.
+	if tot["registries"] != 2.0 || tot["writable"] != 1.0 || tot["repos"] != 8.0 || tot["tags"] != 7.0 || tot["manifests"] != 6.0 || tot["staleRepos"] != 2.0 {
+		t.Fatalf("totals: %v", tot)
+	}
+	regs := out["registries"].([]any)
+	prod, pl := regs[0].(map[string]any), regs[1].(map[string]any)
+	if prod["state"] != "done" || prod["detail"] != true || pl["state"] != "done" || pl["detail"] != false || pl["repos"] != 4.0 {
+		t.Fatalf("registries: %v %v", prod, pl)
+	}
+	age := tot["age"].([]any) // <7d, 7-30d, 30-90d, 90-180d, 180-365d, >1y
+	// prod only (plain OCI has no timestamps): api <7d, web 7-30d, legacy/tool and legacy/ancient >1y
+	if fmt.Sprint(age) != "[1 1 0 0 0 2]" {
+		t.Fatalf("age buckets: %v", age)
+	}
+	if top := out["top"].([]any); top[0].(map[string]any)["repo"] != "platform/api" || top[0].(map[string]any)["tags"] != 3.0 {
+		t.Fatalf("top: %v", top)
+	}
+	if st := out["stale"].([]any); st[0].(map[string]any)["repo"] != "legacy/ancient" {
+		t.Fatalf("stale list must start with the oldest repo: %v", st)
+	}
+	if rec := out["recent"].([]any); rec[0].(map[string]any)["repo"] != "platform/api" {
+		t.Fatalf("recent: %v", rec)
+	}
+
+	// A mutation marks the registry dirty; after the cooldown logic a forced refresh recollects.
+	code, _ := call(t, "POST", s.URL+"/api/v1/stats/refresh", map[string]string{"registry": "nope"})
+	if code != 404 {
+		t.Fatalf("unknown registry: %d", code)
+	}
+	code, _ = call(t, "POST", s.URL+"/api/v1/stats/refresh", map[string]string{"registry": "prod"})
+	if code != 200 {
+		t.Fatalf("refresh: %d", code)
+	}
+	waitStats(t, s.URL)
+}
+
+func TestStatsErrorWhenEveryRepoFails(t *testing.T) {
+	f := &fakeACR{repos: map[string][]*fakeTag{"a": {{"v", dg('a'), time.Now(), false}}}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	// credential the fake rejects at /oauth2/exchange: every upstream call fails
+	bad := &registry.EntraAuth{Cred: badCred{}, Audience: "https://containerregistry.azure.net"}
+	p := registry.NewACR(registry.Info{ID: "r", Name: "R", Host: u.Host}, registry.NewClient(u, up.Client(), bad))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "auto", StatsTTL: time.Hour, StatsWorkers: 2}, Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "r"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"r": p}).Handler())
+	defer s.Close()
+	out := waitStats(t, s.URL)
+	r0 := out["registries"].([]any)[0].(map[string]any)
+	if r0["state"] != "error" || r0["error"] == "" {
+		t.Fatalf("expected a clear error state, got %v", r0)
+	}
+}
+
+type badCred struct{}
+
+func (badCred) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken{Token: "wrong", ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func TestStatsManualModeDoesNotAutoCollect(t *testing.T) {
+	f := &fakeACR{repos: map[string][]*fakeTag{"a": {{"v", dg('a'), time.Now(), false}}}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	p := registry.NewACR(registry.Info{ID: "r", Name: "R", Host: u.Host}, registry.NewClient(u, up.Client(), &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"}))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "manual", StatsTTL: time.Hour, StatsWorkers: 2}, Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "r"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"r": p}).Handler())
+	defer s.Close()
+	_, out := call(t, "GET", s.URL+"/api/v1/stats", nil)
+	time.Sleep(100 * time.Millisecond)
+	_, out = call(t, "GET", s.URL+"/api/v1/stats", nil)
+	if out["registries"].([]any)[0].(map[string]any)["state"] != "idle" {
+		t.Fatalf("manual mode must not collect on view: %v", out)
+	}
+	call(t, "POST", s.URL+"/api/v1/stats/refresh", nil)
+	out = waitStats(t, s.URL)
+	if out["registries"].([]any)[0].(map[string]any)["state"] != "done" {
+		t.Fatalf("manual refresh: %v", out)
 	}
 }

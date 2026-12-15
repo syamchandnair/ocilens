@@ -20,6 +20,16 @@ type Capabilities struct {
 	ManifestListing bool `json:"manifestListing"` // list manifests incl. untagged
 	DeleteTagOnly   bool `json:"deleteTagOnly"`   // delete a tag without deleting the manifest
 	DeleteRepo      bool `json:"deleteRepo"`
+	RepoStats       bool `json:"repoStats"` // cheap per-repository tag/manifest counts and timestamps
+}
+
+// RepoStats are per-repository counters from a single upstream call.
+type RepoStats struct {
+	Name          string     `json:"name"`
+	TagCount      int        `json:"tagCount"`
+	ManifestCount int        `json:"manifestCount"`
+	CreatedAt     *time.Time `json:"createdAt,omitempty"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
 }
 
 // Info describes a configured registry.
@@ -153,6 +163,8 @@ type Provider interface {
 	// Single-item lookups: O(1) regardless of repository size. ErrUnsupported means "list instead".
 	LookupTag(ctx context.Context, repo, tag string) (*Tag, error)
 	LookupManifest(ctx context.Context, repo, digest string) (*ManifestInfo, error)
+	// RepoStats returns counters for one repository (ErrUnsupported if !RepoStats capability).
+	RepoStats(ctx context.Context, repo string) (*RepoStats, error)
 	// Full listings (follow every page; slow on huge repositories, used only as a fallback).
 	Tags(ctx context.Context, repo string) ([]Tag, error)
 	Manifests(ctx context.Context, repo string) ([]ManifestInfo, error) // ErrUnsupported if !ManifestListing

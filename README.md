@@ -21,6 +21,23 @@ docker build -t stowage . ; go test -race ./...
 ```
 See `config.example.yaml` (every option commented), `deploy/docker-compose.yml`, `deploy/kubernetes/`.
 
+## Overview dashboard
+
+The landing page (`#/`, also the **Stowage** logo and the *All registries* entry in the switcher) consolidates every
+registry: totals for registries / repositories / tags / manifests / stale repositories, one card per registry with its own
+numbers and activity-age bar, a combined *repository activity by age* chart, and tables of the largest, most recently
+updated and stale (cleanup-candidate) repositories across all registries. Clicking a repository opens it.
+
+* **How it stays cheap:** ACR returns tag and manifest counts plus timestamps for a repository in one call
+  (`GET /acr/v1/{repo}`), so nothing is listed per tag. Registries are read in the background by a bounded pool
+  (`server.statsConcurrency`, default 8) with live progress on the card; the UI polls only while a collection runs.
+* **Freshness:** `server.stats: auto` (default) collects on first view and again after `server.statsTTL` (15m) or after a
+  delete/lock through Stowage. `manual` collects only when you press *Collect statistics* / *Refresh* (use it for registries
+  with very many repositories, where a full pass costs thousands of API calls).
+* **Limits:** generic OCI registries expose repository names only, so their cards show repository counts. Storage size is not
+  shown: the registry data plane does not report it (it lives in the Azure management plane). A registry whose credentials fail
+  shows the error on its card instead of zeros; repositories that cannot be read are counted as *unreadable*.
+
 ## Safety model (all enforced **server-side**, not just in the UI)
 
 | Control | Behaviour |
@@ -56,7 +73,7 @@ client id, and set label `azure.workload.identity/use: "true"` **on the pod temp
 
 ## HTTP API (`${basePath}/api/v1`)
 
-`GET config/ui` · `GET search?q=` · `GET registries/{id}/tree[?q=&refresh=1]` ·
+`GET config/ui` · `GET search?q=` · `GET stats` · `POST stats/refresh` `{registry?}` · `GET registries/{id}/tree[?q=&refresh=1]` ·
 `GET …/repositories/{repo}/tags[?limit=&cursor=]` · `GET …/repositories/{repo}/manifests[?limit=&cursor=]` (ACR) ·
 (listings are **paged**: follow `nextCursor` until it is absent) · `GET …/repositories/{repo}/inspect/{tag|digest}` ·
 `DELETE …/repositories/{repo}/tags/{tag}[?mode=untag|manifest&confirm=]` ·

@@ -18,7 +18,7 @@ type ACR struct{ *OCI }
 
 func NewACR(info Info, c *Client) *ACR {
 	info.Type = "acr"
-	info.Capabilities = Capabilities{TagTimestamps: true, Lock: true, ManifestListing: true, DeleteTagOnly: true, DeleteRepo: true}
+	info.Capabilities = Capabilities{TagTimestamps: true, Lock: true, ManifestListing: true, DeleteTagOnly: true, DeleteRepo: true, RepoStats: true}
 	return &ACR{OCI: &OCI{info: info, c: c}}
 }
 
@@ -105,6 +105,22 @@ func (a *ACR) ManifestsPage(ctx context.Context, repo, cursor string, limit int)
 		return nil, err
 	}
 	return page, nil
+}
+
+// RepoStats reads GET /acr/v1/{repo}: tag and manifest counts plus timestamps
+// in one call, with no listing of tags or manifests.
+func (a *ACR) RepoStats(ctx context.Context, repo string) (*RepoStats, error) {
+	var r struct {
+		ImageName      string     `json:"imageName"`
+		CreatedTime    *time.Time `json:"createdTime"`
+		LastUpdateTime *time.Time `json:"lastUpdateTime"`
+		ManifestCount  int        `json:"manifestCount"`
+		TagCount       int        `json:"tagCount"`
+	}
+	if _, err := a.c.getJSON(ctx, "/acr/v1/"+escRepo(repo), &r); err != nil {
+		return nil, err
+	}
+	return &RepoStats{Name: repo, TagCount: r.TagCount, ManifestCount: r.ManifestCount, CreatedAt: r.CreatedTime, UpdatedAt: r.LastUpdateTime}, nil
 }
 
 // LookupTag fetches one tag's metadata directly (GET .../_tags/{tag}).
