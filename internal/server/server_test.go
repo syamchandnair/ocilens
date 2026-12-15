@@ -600,6 +600,10 @@ func TestDashboardStatsAcrossRegistries(t *testing.T) {
 	if prod["state"] != "done" || prod["detail"] != true || pl["state"] != "done" || pl["detail"] != false || pl["repos"] != 4.0 {
 		t.Fatalf("registries: %v %v", prod, pl)
 	}
+	pm := prod["map"].([]any)
+	if len(pm) != 4 || pm[0].(map[string]any)["r"] != "platform/api" || pm[0].(map[string]any)["t"] != 3.0 || pm[0].(map[string]any)["a"] != 0.0 || prod["mapOthers"] != 0.0 {
+		t.Fatalf("fleet map data: %v", pm)
+	}
 	age := tot["age"].([]any) // <7d, 7-30d, 30-90d, 90-180d, 180-365d, >1y
 	// prod only (plain OCI has no timestamps): api <7d, web 7-30d, legacy/tool and legacy/ancient >1y
 	if fmt.Sprint(age) != "[1 1 0 0 0 2]" {

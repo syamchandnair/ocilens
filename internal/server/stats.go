@@ -36,6 +36,16 @@ type repoRow struct {
 	CreatedAt *time.Time `json:"createdAt,omitempty"`
 }
 
+// mapCell is one repository in the fleet map: name, tag count and the age
+// bucket of its last update (-1 when unknown).
+type mapCell struct {
+	R string `json:"r"`
+	T int    `json:"t"`
+	A int    `json:"a"`
+}
+
+const mapMax = 300
+
 type regStats struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
@@ -56,6 +66,8 @@ type regStats struct {
 	Top         []repoRow  `json:"top"`
 	Recent      []repoRow  `json:"recent"`
 	Stale       []repoRow  `json:"stale"`
+	Map         []mapCell  `json:"map"`       // largest repositories, compact, for the fleet map
+	MapOthers   int        `json:"mapOthers"` // repositories not in Map
 	CollectedAt *time.Time `json:"collectedAt,omitempty"`
 
 	attempted time.Time
@@ -223,6 +235,26 @@ func (s *Server) collect(id string) {
 		}
 	}
 	out.Top = topRows(all, func(a, b repoRow) bool { return a.Tags > b.Tags }, nil)
+	{
+		sorted := append([]repoRow(nil), all...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Tags > sorted[j].Tags })
+		n := min(len(sorted), mapMax)
+		out.Map = make([]mapCell, 0, n)
+		for _, r := range sorted[:n] {
+			a := -1
+			if r.UpdatedAt != nil {
+				a = len(ageBounds)
+				for j, bound := range ageBounds {
+					if now.Sub(*r.UpdatedAt) < bound {
+						a = j
+						break
+					}
+				}
+			}
+			out.Map = append(out.Map, mapCell{R: r.Repo, T: r.Tags, A: a})
+		}
+		out.MapOthers = len(sorted) - n
+	}
 	out.Recent = topRows(all, func(a, b repoRow) bool { return upd(a).After(upd(b)) }, func(r repoRow) bool { return r.UpdatedAt != nil })
 	out.Stale = topRows(all, func(a, b repoRow) bool { return upd(a).Before(upd(b)) }, func(r repoRow) bool {
 		return r.UpdatedAt != nil && now.Sub(*r.UpdatedAt) >= staleAfter
@@ -233,6 +265,7 @@ func (s *Server) collect(id string) {
 	st.State, st.Error, st.Done, st.Total, st.Failed = "done", "", len(repos), len(repos), out.Failed
 	st.Repos, st.Tags, st.Manifests, st.StaleRepos, st.Age = out.Repos, out.Tags, out.Manifests, out.StaleRepos, out.Age
 	st.Top, st.Recent, st.Stale = out.Top, out.Recent, out.Stale
+	st.Map, st.MapOthers = out.Map, out.MapOthers
 	st.CollectedAt = &now
 	s.stats.mu.Unlock()
 }

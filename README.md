@@ -28,6 +28,12 @@ registry: totals for registries / repositories / tags / manifests / stale reposi
 numbers and activity-age bar, a combined *repository activity by age* chart, and tables of the largest, most recently
 updated and stale (cleanup-candidate) repositories across all registries. Clicking a repository opens it.
 
+The page is a sequence of full-bleed tiles (dark hero with count-up totals, registry cards, dark **fleet map**, activity
+tables). The fleet map is a treemap of the 400 largest repositories: area follows tag count (compressed scale), colour follows
+the age of the last update; hover for details, click to open. `Ctrl/Cmd+K` (or `/`) opens a command palette that searches
+repositories across every registry; `Esc` closes layers. Animations are skipped under `prefers-reduced-motion`.
+The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry) and `mapOthers` for each ACR registry.
+
 * **How it stays cheap:** ACR returns tag and manifest counts plus timestamps for a repository in one call
   (`GET /acr/v1/{repo}`), so nothing is listed per tag. Registries are read in the background by a bounded pool
   (`server.statsConcurrency`, default 8) with live progress on the card; the UI polls only while a collection runs.

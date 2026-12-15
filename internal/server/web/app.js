@@ -39,7 +39,8 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
   sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
-  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null };
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, enter: true, bulkShown: false, mapReg: '' };
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const curReg = () => S.cfg.registries.find(r => r.id === S.reg);
@@ -71,7 +72,8 @@ async function copy(text) { try { await navigator.clipboard.writeText(text); toa
 // ---------- routing ----------
 function go(reg, path) { const hash = '#/' + encodeURIComponent(reg) + (path ? '/' + segs(path) : ''); if (location.hash === hash) route(); else location.hash = hash; }
 async function route() {
-  clearTimeout(S.statsTimer); S.statsTimer = null;
+  clearTimeout(S.statsTimer); S.statsTimer = null; S.enter = true;
+  const pal = $('.pal'); if (pal && pal._close) pal._close();
   const raw = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
   if (!raw) { S.home = true; S.reg = null; S.path = ''; S.drawer = null; S.loadToken++; render(); loadStats(); return; }
   S.home = false;
@@ -136,25 +138,29 @@ async function loadRepo() { S.loadToken++; startTags(); }
 
 // ---------- rendering ----------
 function render() {
+  hideTip();
   const app = $('#app'); const keep = $('.content') ? $('.content').scrollTop : 0; const sb = $('.side') ? $('.side').scrollTop : 0;
   const focusId = document.activeElement && document.activeElement.id; const caret = document.activeElement && document.activeElement.selectionStart;
-  app.replaceChildren(...[h('div', { class: 'app' }, topbar(), h('div', { class: 'main' }, sidebar(), h('div', { class: 'content' }, content()))), S.drawer ? drawer() : null].filter(Boolean));
+  if (!S.sel.size) S.bulkShown = false;
+  app.replaceChildren(...[h('div', { class: 'app' }, topbar(), h('div', { class: 'main' }, sidebar(), h('div', { class: 'content' + (S.home ? ' home' : '') }, h('div', { class: 'view' + (S.enter ? ' enter' : '') }, content())))), S.drawer ? drawer() : null].filter(Boolean));
+  S.enter = false;
   if ($('.content')) $('.content').scrollTop = keep; if ($('.side')) $('.side').scrollTop = sb;
   if (focusId) { const el = document.getElementById(focusId); if (el) { el.focus(); try { el.setSelectionRange(caret, caret); } catch { /* n/a */ } } }
 }
 
 function topbar() {
   const r = S.reg && curReg();
-  const sel = h('select', { id: 'regsel', title: 'Switch registry', onchange: e => { if (e.target.value) go(e.target.value, ''); else location.hash = '#/'; } },
-    [h('option', { value: '', selected: !S.reg }, 'All registries (overview)')].concat(S.cfg.registries.map(x => h('option', { value: x.id, selected: x.id === S.reg }, x.name))));
-  const search = h('div', { class: 'search-wrap' }, h('input', { id: 'gsearch', type: 'search', placeholder: 'Search repositories in all registries…', oninput: debounce(globalSearch, 250) }), h('div', { id: 'gresults', class: 'dropdown', hidden: true }));
+  const sel = h('select', { id: 'regsel', class: 'pill-select', title: 'Switch registry', onchange: e => { if (e.target.value) go(e.target.value, ''); else location.hash = '#/'; } },
+    [h('option', { value: '', selected: !S.reg }, 'All registries')].concat(S.cfg.registries.map(x => h('option', { value: x.id, selected: x.id === S.reg }, x.name))));
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   return h('div', { class: 'top' },
     h('a', { class: 'brand', href: '#/', title: 'Overview' }, h('img', { src: 'favicon.svg', alt: '' }), S.cfg.title),
     sel, r ? h('span', { class: 'badge ' + (r.allowDelete ? 'rw' : 'ro'), title: r.allowDelete ? 'Deletes are enabled for this registry' : 'Deletes are disabled by server config' }, r.allowDelete ? 'READ-WRITE' : 'READ-ONLY') : null,
     r && r.requireConfirm ? h('span', { class: 'badge', title: 'Typed confirmation required before deleting' }, 'CONFIRM') : null,
     r ? h('span', { class: 'badge' }, r.type.toUpperCase()) : null,
-    h('div', { class: 'spacer' }), search,
-    h('button', { class: 'btn icon', title: 'Toggle theme', onclick: toggleTheme }, icon('moon')),
+    h('div', { class: 'spacer' }),
+    h('button', { class: 'searchbtn', id: 'gsearch', title: 'Search repositories in all registries', onclick: openPalette }, icon('search'), h('span', { class: 't' }, 'Search repositories'), h('span', { class: 'kbd' }, mac ? '⌘K' : 'Ctrl K')),
+    h('button', { class: 'btn icon ghost', title: 'Toggle theme', onclick: toggleTheme }, icon('moon')),
     S.cfg.authMode !== 'none' ? h('span', { class: 'muted', title: 'Signed in' }, S.cfg.user) : null);
 }
 function toggleTheme() { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; localStorage.setItem('theme', t); }
@@ -162,7 +168,7 @@ function toggleTheme() { const t = document.documentElement.dataset.theme === 'd
 function sidebar() {
   if (S.home) return h('div', { class: 'side' },
     h('div', { class: 'tree-row sel' }, h('span', { class: 'chev' }), icon('folder'), h('span', { class: 'name' }, 'Overview')),
-    h('div', { class: 'muted', style: 'padding:10px 16px 4px;font-size:12px;text-transform:uppercase;letter-spacing:.04em' }, 'Registries'),
+    h('div', { class: 'side-h' }, 'Registries'),
     S.cfg.registries.map(r => h('div', { class: 'tree-row', onclick: () => go(r.id, ''), title: r.host }, h('span', { class: 'chev' }), icon('box'), h('span', { class: 'name' }, r.name), h('span', { class: 'badge ' + (r.allowDelete ? 'rw' : 'ro') }, r.allowDelete ? 'RW' : 'RO'))));
   const filt = h('div', { style: 'padding:0 10px 8px' }, h('input', { id: 'tfilter', type: 'search', style: 'width:100%', placeholder: 'Filter folders…', value: S.treeFilter, oninput: e => { S.treeFilter = e.target.value; render(); } }));
   const rows = [];
@@ -182,7 +188,7 @@ function sidebar() {
   if (S.tree) walk(S.tree, 0);
   return h('div', { class: 'side' },
     h('div', { class: 'tree-row' + (S.path === '' ? ' sel' : ''), onclick: () => go(S.reg, '') }, h('span', { class: 'chev' }), icon('folder'), h('span', { class: 'name' }, curReg() ? curReg().name : ''), S.tree ? h('span', { class: 'cnt' }, S.tree.count) : null),
-    filt, rows, S.loading && !S.tree ? h('div', { class: 'muted', style: 'padding:10px 16px' }, h('span', { class: 'spin' }), ' loading…') : null);
+    filt, rows, S.loading && !S.tree ? h('div', { class: 'muted', style: 'padding:10px 22px' }, h('span', { class: 'spin' }), ' loading…') : null);
 }
 function subtreeMatches(n, f) { return n.path.toLowerCase().includes(f) || (n.children || []).some(c => subtreeMatches(c, f)); }
 
@@ -197,19 +203,23 @@ function content() {
   if (!S.reg) return h('div', { class: 'empty' }, 'No registries configured.');
   if (S.error && !S.tree) return h('div', {}, crumbs(), h('div', { class: 'note err' }, S.error));
   const n = findNode(S.path);
-  if (!S.tree) return h('div', { class: 'muted' }, h('span', { class: 'spin' }), ' Loading repositories…');
+  if (!S.tree) return skeleton();
   if (!n) return h('div', {}, crumbs(), h('div', { class: 'empty' }, 'Nothing at this path. It may have been deleted.'));
   if (n.isRepo) return repoView(n);
   return folderView(n);
 }
 
+function skeleton() {
+  return h('div', {}, h('div', { class: 'skel', style: 'height:14px;width:180px;margin-bottom:16px' }), h('div', { class: 'skel', style: 'height:38px;width:min(420px,70%);margin-bottom:28px' }),
+    [0, 1, 2, 3, 4, 5].map(i => h('div', { class: 'skel', style: `height:44px;margin:10px 0;opacity:${1 - i * .13}` })));
+}
 function folderView(n) {
   const kids = n.children || [];
-  return h('div', {}, crumbs(), h('h1', {}, S.path || curReg().name), h('div', { class: 'muted' }, `${n.count} repositor${n.count === 1 ? 'y' : 'ies'}`),
-    h('div', { class: 'toolbar' }, h('button', { class: 'btn', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
-    kids.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Type'), h('th', { class: 'num' }, 'Repositories'))),
-      h('tbody', {}, kids.map(c => h('tr', {}, h('td', {}, h('button', { class: 'link', onclick: () => { if ((c.children || []).length) S.expanded.add(c.path); go(S.reg, c.path); } }, icon(c.isRepo ? 'box' : 'folder'), ' ', c.name)),
-        h('td', { class: 'muted' }, c.isRepo ? ((c.children || []).length ? 'repository + folder' : 'repository') : 'folder'), h('td', { class: 'num' }, c.count))))) : h('div', { class: 'empty' }, 'Empty.'));
+  return h('div', {}, crumbs(), h('h1', {}, S.path ? S.path.split('/').pop() : curReg().name),
+    h('div', { class: 'sub' }, `${n.count.toLocaleString()} repositor${n.count === 1 ? 'y' : 'ies'}`, h('button', { class: 'btn ghost', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
+    kids.length ? h('div', { class: 'tiles' }, kids.map(c => h('button', { class: 'tile', onclick: () => { if ((c.children || []).length) S.expanded.add(c.path); go(S.reg, c.path); } },
+      icon(c.isRepo ? 'box' : 'folder'), h('div', { class: 'n' }, c.name),
+      h('div', { class: 'c' }, c.isRepo ? ((c.children || []).length ? `repository · ${c.count - 1} nested` : 'repository') : `${c.count.toLocaleString()} repositor${c.count === 1 ? 'y' : 'ies'}`)))) : h('div', { class: 'empty' }, 'Empty.'));
 }
 
 // ----- repository view -----
@@ -234,10 +244,10 @@ function repoView() {
   const hdr = (label, col, cls) => h('th', { class: (cls || '') + ' sortable', onclick: () => { if (S.sort === col) S.order = S.order === 'asc' ? 'desc' : 'asc'; else { S.sort = col; S.order = col === 'name' ? 'asc' : 'desc'; } render(); } }, label + (S.sort === col ? (S.order === 'asc' ? ' ▲' : ' ▼') : ''));
   const lockableOK = r.allowDelete && cap.lock;
   return h('div', {}, crumbs(), h('h1', {}, S.path),
-    h('div', { class: 'muted' }, isTags ? `${S.tags.length.toLocaleString()}${partial(S.tagLoader)} tags` : `${(S.mans || []).length.toLocaleString()}${partial(S.manLoader)} manifests`, !isTags && S.mans ? ` · ${S.mans.filter(m => !m.tags.length).length.toLocaleString()} untagged` : ''),
+    h('div', { class: 'sub' }, isTags ? `${S.tags.length.toLocaleString()}${partial(S.tagLoader)} tag${S.tags.length === 1 ? '' : 's'}` : `${(S.mans || []).length.toLocaleString()}${partial(S.manLoader)} manifests`, !isTags && S.mans ? ` · ${S.mans.filter(m => !m.tags.length).length.toLocaleString()} untagged` : ''),
     loaderBanner(isTags ? S.tagLoader : S.manLoader, isTags ? 'tags' : 'manifests'),
     isTags ? sizesBanner() : null,
-    cap.manifestListing ? h('div', { class: 'tabs' }, ['tags', 'manifests'].map(v => h('button', { class: S.view === v ? 'on' : '', onclick: () => { S.view = v; S.sel = new Set(); S.filter = ''; S.show = SHOW_STEP; if (v === 'manifests' && !S.manLoader) startManifests(); else render(); } }, v === 'tags' ? 'Tags' : 'All manifests (incl. untagged)'))) : null,
+    cap.manifestListing ? h('div', { style: 'margin-top:20px' }, h('div', { class: 'seg', role: 'tablist' }, ['tags', 'manifests'].map(v => h('button', { role: 'tab', class: S.view === v ? 'on' : '', onclick: () => { S.view = v; S.sel = new Set(); S.filter = ''; S.show = SHOW_STEP; if (v === 'manifests' && !S.manLoader) startManifests(); else render(); } }, v === 'tags' ? 'Tags' : 'All manifests (incl. untagged)')))) : null,
     h('div', { class: 'toolbar' },
       h('input', { id: 'rfilter', type: 'search', placeholder: isTags ? 'Filter tags or digest…' : 'Filter tag or digest…', value: S.filter, oninput: e => { S.filter = e.target.value; S.show = SHOW_STEP; render(); } }),
       !isTags ? h('label', { class: 'row', style: 'margin:0' }, h('input', { type: 'checkbox', checked: S.untaggedOnly, onchange: e => { S.untaggedOnly = e.target.checked; render(); } }), 'Untagged only') : null,
@@ -257,7 +267,7 @@ const partial = L => (L && L.state !== 'done' && L.state !== 'idle') ? '+' : '';
 const loaderBusy = L => !!L && (L.state === 'loading' || L.state === 'idle');
 function loaderBanner(L, noun) {
   if (!L || L.state === 'done') return null;
-  if (L.state === 'loading' || L.state === 'idle') return h('div', { class: 'note', style: 'background:var(--accent-bg);color:var(--accent);display:flex;gap:10px;align-items:center' }, h('span', { class: 'spin' }), `Loaded ${L.n.toLocaleString()} ${noun} so far (newest first) — large repositories load in the background.`, h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: () => { L.state = 'stopped'; render(); } }, 'Stop'));
+  if (L.state === 'loading' || L.state === 'idle') return h('div', { class: 'note info' }, h('span', { class: 'spin' }), `Loaded ${L.n.toLocaleString()} ${noun} so far (newest first) — large repositories load in the background.`, h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: () => { L.state = 'stopped'; render(); } }, 'Stop'));
   if (L.state === 'stopped') return h('div', { class: 'note' }, `Stopped: showing the first ${L.n.toLocaleString()} ${noun}. `, h('button', { class: 'link', onclick: () => runLoader(L) }, 'Load more'));
   return h('div', { class: 'note err' }, `Loading stopped after ${L.n.toLocaleString()} ${noun}: ${L.err} `, h('button', { class: 'link', onclick: () => runLoader(L) }, 'Resume'));
 }
@@ -272,23 +282,23 @@ function chk(key) { if (!curReg().allowDelete) return h('td', {}); return h('td'
 function tagRow(t, r) {
   return h('tr', { class: S.sel.has(t.name) ? 'checked' : '' }, chk(t.name),
     h('td', {}, h('button', { class: 'link', onclick: () => openDrawer(t.name, t) }, t.name)),
-    h('td', { class: 'mono' }, h('span', { title: t.digest }, shortDigest(t.digest)), ' ', h('button', { class: 'btn ghost icon', title: 'Copy digest', onclick: () => copy(t.digest) }, icon('copy'))),
+    h('td', { class: 'mono' }, h('span', { title: t.digest }, shortDigest(t.digest)), ' ', h('button', { class: 'btn ghost icon rowact', title: 'Copy digest', onclick: () => copy(t.digest) }, icon('copy'))),
     h('td', {}, platform(t)), h('td', { class: 'num' }, fmtSize(t.size)), h('td', {}, when(t.createdAt)), h('td', {}, when(t.updatedAt)), h('td', {}, stateCell(t)),
-    h('td', {}, h('button', { class: 'btn ghost icon', title: 'Copy docker pull', onclick: () => copy(`docker pull ${pullBase()}:${t.name}`) }, icon('copy'))));
+    h('td', {}, h('button', { class: 'btn ghost icon rowact', title: 'Copy docker pull', onclick: () => copy(`docker pull ${pullBase()}:${t.name}`) }, icon('copy'))));
 }
 function manRow(m, r) {
   return h('tr', { class: S.sel.has(m.digest) ? 'checked' : '' }, chk(m.digest),
     h('td', { class: 'mono' }, h('button', { class: 'link mono', title: m.digest, onclick: () => openDrawer(m.digest, m) }, shortDigest(m.digest))),
     h('td', {}, m.tags.length ? m.tags.map(t => h('span', { class: 'chip' }, t)) : h('span', { class: 'badge rw' }, 'untagged')),
     h('td', {}, platform(m)), h('td', { class: 'num' }, fmtSize(m.size)), h('td', {}, when(m.createdAt)), h('td', {}, stateCell(m)),
-    h('td', {}, h('button', { class: 'btn ghost icon', title: 'Copy docker pull', onclick: () => copy(`docker pull ${pullBase()}@${m.digest}`) }, icon('copy'))));
+    h('td', {}, h('button', { class: 'btn ghost icon rowact', title: 'Copy docker pull', onclick: () => copy(`docker pull ${pullBase()}@${m.digest}`) }, icon('copy'))));
 }
 function bulkBar(lockable, isTags) {
-  const r = curReg();
-  return h('div', { class: 'bulk' }, h('b', {}, `${S.sel.size} selected`),
+  const r = curReg(), first = !S.bulkShown; S.bulkShown = true;
+  return h('div', { class: 'bulk' + (first ? ' in' : ''), role: 'toolbar', 'aria-label': 'Selection actions' }, h('b', {}, `${S.sel.size} selected`),
     r.allowDelete ? h('button', { class: 'btn danger', onclick: () => deleteDialog(isTags ? 'untag' : 'manifest') }, icon('trash'), 'Delete…') : h('span', { class: 'muted' }, 'registry is read-only'),
     lockable ? [h('button', { class: 'btn', onclick: () => doLock(true) }, icon('lock'), 'Lock'), h('button', { class: 'btn', onclick: () => doLock(false) }, icon('unlock'), 'Unlock')] : null,
-    h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: () => { S.sel = new Set(); render(); } }, 'Clear'));
+    h('button', { class: 'btn ghost', onclick: () => { S.sel = new Set(); render(); } }, 'Clear'));
 }
 const selItems = () => [...S.sel].map(k => S.view === 'tags' ? { tag: k } : { digest: k });
 
@@ -403,11 +413,11 @@ function cmdLine(text) { return h('div', { class: 'cmd' }, h('code', {}, text), 
 function drawer() {
   const d = S.drawer, m = d.data; const isDigest = d.ref.startsWith('sha');
   const ref = isDigest ? '@' + d.ref : ':' + d.ref;
-  const body = [];
-  body.push(h('div', { style: 'display:flex;align-items:center;gap:8px' }, h('b', { style: 'font-size:16px;word-break:break-all' }, S.path + (isDigest ? '@' + shortDigest(d.ref) : ':' + d.ref)), h('div', { class: 'spacer' }), h('button', { class: 'btn icon', onclick: () => { S.drawer = null; render(); } }, icon('x'))));
+  const body = [], first = !d.shown; d.shown = true;
+  body.push(h('div', { style: 'display:flex;align-items:flex-start;gap:8px' }, h('div', { class: 'dtitle' }, S.path + (isDigest ? '@' + shortDigest(d.ref) : ':' + d.ref)), h('div', { class: 'spacer' }), h('button', { class: 'btn icon', title: 'Close (Esc)', onclick: closeDrawer }, icon('x'))));
   if (d.stack.length) body.push(h('button', { class: 'link', onclick: () => { const p = d.stack.pop(); loadDrawer(p); } }, '← back to image index'));
   body.push(h('h3', {}, 'Pull'), cmdLine(`docker pull ${pullBase()}${ref}`), cmdLine(`crane pull ${pullBase()}${ref} image.tar`));
-  if (d.loading) body.push(h('div', { class: 'muted' }, h('span', { class: 'spin' }), ' inspecting…'));
+  if (d.loading) body.push(h('div', { class: 'skel', style: 'height:90px;margin-top:20px' }), h('div', { class: 'skel', style: 'height:140px;margin-top:14px' }));
   if (d.err) body.push(h('div', { class: 'note err' }, d.err));
   if (m) {
     body.push(h('h3', {}, 'Summary'), h('dl', { class: 'kv' },
@@ -435,8 +445,9 @@ function drawer() {
     if (m.labels && Object.keys(m.labels).length) body.push(h('h3', {}, 'Labels'), h('dl', { class: 'kv' }, Object.entries(m.labels).flatMap(([k, v]) => [h('dt', { style: 'word-break:break-all' }, k), h('dd', {}, v)])));
     if (m.raw) { let pretty = m.raw; try { pretty = JSON.stringify(JSON.parse(m.raw), null, 2); } catch { /* keep raw */ } body.push(h('h3', {}, 'Raw manifest'), h('pre', { class: 'raw' }, pretty)); }
   }
-  return h('div', { class: 'drawer' }, body);
+  return h('div', {}, h('div', { class: 'scrim' + (first ? ' enter' : ''), onmousedown: closeDrawer }), h('div', { class: 'drawer' + (first ? ' enter' : ''), role: 'dialog', 'aria-label': 'Inspect ' + d.ref }, body));
 }
+function closeDrawer() { S.drawer = null; render(); }
 function cleanStep(s) { return s.replace(/^\/bin\/sh -c #\(nop\)\s*/, '').replace(/^\/bin\/sh -c /, 'RUN ').replace(/\s+/g, ' ').slice(0, 400); }
 
 // ----- overview dashboard -----
@@ -453,9 +464,6 @@ async function refreshStats(registry) {
 const num = n => (n || 0).toLocaleString();
 const AGE_COLORS = ['var(--a0)', 'var(--a1)', 'var(--a2)', 'var(--a3)', 'var(--a4)', 'var(--a5)'];
 
-function kpi(label, value, sub, tone) {
-  return h('div', { class: 'kpi' + (tone ? ' ' + tone : '') }, h('div', { class: 'kpi-label' }, label), h('div', { class: 'kpi-value' }, value), sub ? h('div', { class: 'kpi-sub' }, sub) : null);
-}
 function ageBar(age, labels) {
   const total = age.reduce((a, b) => a + b, 0);
   if (!total) return h('div', { class: 'agebar empty' }, h('span', { class: 'muted' }, 'no data'));
@@ -463,7 +471,7 @@ function ageBar(age, labels) {
     age.map((n, i) => n ? h('span', { style: `flex:${n};background:${AGE_COLORS[i]}`, title: `${labels[i]}: ${num(n)} repositories` }) : null));
 }
 function repoTable(title, hint, rows, cols) {
-  return h('div', { class: 'panel' }, h('h3', {}, title), hint ? h('div', { class: 'muted', style: 'margin:-4px 0 8px;font-size:12.5px' }, hint) : null,
+  return h('div', { class: 'panel' }, h('h3', {}, title), hint ? h('div', { class: 'hint' }, hint) : null,
     rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Repository'), cols.map(c => h('th', { class: c.num ? 'num' : '' }, c.label)))),
       h('tbody', {}, rows.map(r => h('tr', {}, h('td', {}, h('span', { class: 'badge' }, regName(r.registry)), ' ', h('button', { class: 'link', title: r.repo, onclick: () => { expandTo(r.repo); go(r.registry, r.repo); } }, r.repo)),
         cols.map(c => h('td', { class: c.num ? 'num' : '' }, c.cell(r))))))) : h('div', { class: 'muted', style: 'padding:8px 0' }, 'Nothing to show.'));
@@ -487,47 +495,148 @@ function regCard(st) {
       h('div', { class: 'spacer' }), h('button', { class: 'btn ghost', disabled: busy, onclick: () => refreshStats(st.id) }, icon('refresh'), 'Refresh'), h('button', { class: 'btn', onclick: () => go(st.id, '') }, 'Open')));
 }
 
-function dashboard() {
-  const st = S.stats;
-  if (!st) return S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : h('div', { class: 'muted' }, h('span', { class: 'spin' }), ' Loading overview…');
-  const t = st.totals, busy = t.collecting > 0;
-  const anyIdle = st.registries.some(r => r.state === 'idle');
-  return h('div', {},
-    h('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, h('h1', { style: 'margin:0' }, 'Overview'), h('span', { class: 'muted' }, `${t.registries} registr${t.registries === 1 ? 'y' : 'ies'}`),
-      h('div', { class: 'spacer' }), busy ? h('span', { class: 'muted' }, h('span', { class: 'spin' }), ` collecting ${t.collecting} of ${t.registries}…`) : null,
-      h('button', { class: 'btn', disabled: busy, onclick: () => refreshStats() }, icon('refresh'), anyIdle && st.mode === 'manual' ? 'Collect statistics' : 'Refresh all')),
-    st.mode === 'manual' && anyIdle ? h('div', { class: 'note' }, 'Statistics collection is set to manual (server.stats: manual). Press “Collect statistics” to read the registries.') : null,
-    S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : null,
-    t.errors ? h('div', { class: 'note err' }, `${t.errors} registr${t.errors === 1 ? 'y' : 'ies'} could not be read. Details are on the cards below.`) : null,
-    h('div', { class: 'kpis' },
-      kpi('Registries', num(t.registries), `${t.writable} writable · ${t.registries - t.writable} read-only`),
-      kpi('Repositories', num(t.repos)), kpi('Tags', num(t.tags)), kpi('Manifests', num(t.manifests)),
-      kpi(`Stale repositories`, num(t.staleRepos), `no update in ${st.staleDays}+ days`, t.staleRepos ? 'warn' : '')),
-    busy ? h('div', { class: 'muted', style: 'margin:-4px 0 10px;font-size:12.5px' }, 'Totals are partial until every registry finishes.') : null,
-    h('div', { class: 'cards' }, st.registries.map(regCard)),
-    t.age.some(n => n) ? h('div', { class: 'panel' }, h('h3', {}, 'Repository activity by age of last update'),
-      h('div', { class: 'agerow' }, h('span', { class: 'agelabel' }, 'All registries'), ageBar(t.age, st.ageLabels), h('span', { class: 'muted num' }, num(t.age.reduce((a, b) => a + b, 0)))),
-      st.registries.filter(r => r.detail && r.state === 'done').map(r => h('div', { class: 'agerow' }, h('span', { class: 'agelabel', title: r.name }, r.name), ageBar(r.age, st.ageLabels), h('span', { class: 'muted num' }, num(r.age.reduce((a, b) => a + b, 0))))),
-      h('div', { class: 'legend' }, st.ageLabels.map((l, i) => h('span', {}, h('i', { style: `background:${AGE_COLORS[i]}` }), `${l} (${num(t.age[i])})`)))) : null,
-    h('div', { class: 'two' },
-      repoTable('Largest repositories', 'by number of tags', st.top, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Updated', cell: r => when(r.updatedAt) }]),
-      repoTable('Recently updated', 'latest pushes across all registries', st.recent, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Updated', cell: r => when(r.updatedAt) }])),
-    repoTable('Cleanup candidates', `repositories not updated in ${st.staleDays}+ days, oldest first`, st.stale, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Last update', cell: r => when(r.updatedAt) }]));
+// Numbers count up once, then stay put: re-renders (polling) continue from the value last shown.
+function countUp(key, value) {
+  const el = h('span', { class: 'tnum' }), from = S.shown[key] || 0;
+  if (from === value || REDUCED) { S.shown[key] = value; el.textContent = num(value); return el; }
+  const tk = S.tk[key] = (S.tk[key] || 0) + 1, t0 = performance.now(), dur = 900;
+  el.textContent = num(from);
+  (function f(t) {
+    if (S.tk[key] !== tk) return;
+    const p = Math.min(1, (t - t0) / dur), v = Math.round(from + (value - from) * (1 - Math.pow(1 - p, 3)));
+    S.shown[key] = v; el.textContent = num(v);
+    if (p < 1) requestAnimationFrame(f);
+  })(t0);
+  return el;
+}
+function big(key, label, value, tone, sub) {
+  return h('div', { class: 'big' + (tone ? ' ' + tone : '') }, h('div', { class: 'v' }, countUp(key, value)), h('div', { class: 'l' }, label), sub ? h('div', { class: 'muted', style: 'font-size:12.5px' }, sub) : null);
 }
 
-// ----- global search -----
-async function globalSearch(e) {
-  const box = $('#gresults'), q = e.target.value.trim();
-  if (q.length < 2) { box.hidden = true; return; }
-  try {
-    const r = await api('search?q=' + encodeURIComponent(q)); box.replaceChildren();
-    if (!r.hits.length) box.append(h('div', { class: 'muted' }, 'No repositories found'));
-    r.hits.forEach(x => box.append(h('div', { onclick: () => { box.hidden = true; e.target.value = ''; expandTo(x.repo); go(x.registry, x.repo); } }, h('span', { class: 'badge' }, x.registry), ' ', x.repo)));
-    Object.entries(r.errors || {}).forEach(([k, v]) => box.append(h('div', { class: 'note err' }, `${k}: ${v}`)));
-    box.hidden = false;
-  } catch (err) { box.replaceChildren(h('div', { class: 'note err' }, err.message)); box.hidden = false; }
+// Squarified treemap (Bruls et al.): lays items (sorted by weight, descending) into W×H.
+function squarify(items, W, H) {
+  const total = items.reduce((a, b) => a + b.w, 0), scale = W * H / total, out = [];
+  let x = 0, y = 0, w = W, hh = H, row = [];
+  const rest = items.map(i => ({ i, a: i.w * scale }));
+  const worst = (r, side) => { const s = r.reduce((a, b) => a + b.a, 0); let mx = 0, mn = Infinity; for (const c of r) { mx = Math.max(mx, c.a); mn = Math.min(mn, c.a); } return Math.max(side * side * mx / (s * s), s * s / (side * side * mn)); };
+  const lay = r => {
+    const s = r.reduce((a, b) => a + b.a, 0);
+    if (w >= hh) { const rw = s / hh; let yy = y; for (const c of r) { const rh = c.a / rw; out.push({ it: c.i, x, y: yy, w: rw, h: rh }); yy += rh; } x += rw; w -= rw; }
+    else { const rh = s / w; let xx = x; for (const c of r) { const rw = c.a / rh; out.push({ it: c.i, x: xx, y, w: rw, h: rh }); xx += rw; } y += rh; hh -= rh; }
+  };
+  let k = 0;
+  while (k < rest.length) {
+    const side = Math.min(w, hh), nx = rest[k];
+    if (!row.length || worst([...row, nx], side) <= worst(row, side)) { row.push(nx); k++; } else { lay(row); row = []; }
+  }
+  if (row.length) lay(row);
+  return out;
 }
-document.addEventListener('click', e => { const b = $('#gresults'); if (b && !e.target.closest('.search-wrap')) b.hidden = true; });
+function hideTip() { document.querySelectorAll('.maptip').forEach(e => e.remove()); }
+function showTip(x, y, c) {
+  hideTip();
+  const t = h('div', { class: 'maptip dark-tip' }, h('b', {}, c.r), h('div', { class: 'muted' }, `${regName(c.reg)} · ${num(c.t)} tags`), h('div', { class: 'muted' }, c.a >= 0 ? 'Updated ' + S.stats.ageLabels[c.a] : 'Update time unknown'));
+  document.body.append(t);
+  const bw = t.offsetWidth, bh = t.offsetHeight;
+  t.style.left = Math.max(8, Math.min(x + 16, innerWidth - bw - 8)) + 'px'; t.style.top = Math.max(8, Math.min(y + 16, innerHeight - bh - 8)) + 'px';
+}
+function fleetMap(st) {
+  const regs = st.registries.filter(r => r.detail && r.map && r.map.length);
+  if (!regs.length) return h('div', { class: 'empty', style: 'background:var(--panel)' }, st.totals.collecting ? 'Reading registries…' : 'The fleet map appears once tag counts are collected (ACR registries).');
+  const sel = S.mapReg && regs.some(r => r.id === S.mapReg) ? S.mapReg : '';
+  const src = regs.filter(r => !sel || r.id === sel);
+  const cells = src.flatMap(r => r.map.map(c => ({ ...c, reg: r.id }))).sort((a, b) => b.t - a.t).slice(0, 400);
+  const more = src.reduce((n, r) => n + r.repos, 0) - cells.length;
+  const VW = 1000, VH = 430, light = [0, 1, 4, 5];
+  const rects = squarify(cells.map(c => ({ ...c, w: Math.pow(Math.max(c.t, 1), .4) })), VW, VH);
+  const map = h('div', { class: 'map', role: 'group', 'aria-label': 'Fleet map: repositories sized by tag count and coloured by age of last update' }, rects.map(r => {
+    const c = r.it, bg = c.a >= 0 ? `var(--a${c.a})` : '#3b4652', fg = c.a >= 0 && !light.includes(c.a) || c.a < 0 ? '#eef2f6' : '#05161a';
+    const label = r.w > 80 && r.h > 38, count = label && r.h > 60;
+    return h('button', { class: 'cell', style: `left:${r.x / VW * 100}%;top:${r.y / VH * 100}%;width:${r.w / VW * 100}%;height:${r.h / VH * 100}%;color:${fg}`, 'aria-label': `${c.r}, ${c.t} tags`,
+      onclick: () => { hideTip(); expandTo(c.r); go(c.reg, c.r); },
+      onmousemove: e => showTip(e.clientX, e.clientY, c), onmouseleave: hideTip,
+      onfocus: e => { const b = e.target.getBoundingClientRect(); showTip(b.left, b.top, c); }, onblur: hideTip },
+      h('i', { style: `background:${bg}` }), label ? h('span', {}, c.r) : null, count ? h('em', {}, `${num(c.t)} tags`) : null);
+  }));
+  return h('div', {},
+    h('div', { class: 'map-tools' }, h('div', { class: 'seg' }, [{ id: '', name: 'All registries' }, ...regs.map(r => ({ id: r.id, name: r.name }))].map(o => h('button', { class: o.id === sel ? 'on' : '', onclick: () => { S.mapReg = o.id; render(); } }, o.name)))),
+    map,
+    h('div', { class: 'legend' }, st.ageLabels.map((l, i) => h('span', {}, h('i', { style: `background:var(--a${i})` }), l)), h('span', {}, h('i', { style: 'background:#3b4652' }), 'unknown')),
+    h('div', { class: 'mapnote' }, `Area reflects tag count (compressed so large repositories do not hide small ones), colour reflects age of last update. Showing the ${num(cells.length)} largest repositories${more > 0 ? `; ${num(more)} smaller ones are not drawn` : ''}.`));
+}
+
+function dashboard() {
+  const st = S.stats;
+  if (!st) return h('section', { class: 'band dark hero', style: 'min-height:70vh' }, h('div', { class: 'wrap' }, h('div', { class: 'eyebrow' }, 'Overview'),
+    S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : [h('div', { class: 'skel', style: 'height:56px;width:min(520px,80%);margin:10px 0 18px' }), h('div', { class: 'skel', style: 'height:20px;width:min(360px,60%)' }),
+      h('div', { class: 'bigs' }, [0, 1, 2, 3].map(() => h('div', { class: 'big' }, h('div', { class: 'skel', style: 'height:56px;width:70%' }))))]));
+  const t = st.totals, busy = t.collecting > 0, anyIdle = st.registries.some(r => r.state === 'idle');
+  const last = st.registries.map(r => r.collectedAt).filter(Boolean).sort().pop();
+  const n = `${t.registries} registr${t.registries === 1 ? 'y' : 'ies'}`;
+  const status = busy ? [`Reading ${t.collecting} of ${n}… totals are partial until it finishes.`] : last ? [`${n}, ${t.writable} writable. Updated `, when(last), '.'] : [`${n} configured.`];
+  const done = st.registries.filter(r => r.detail && r.state === 'done');
+  return h('div', {},
+    h('section', { class: 'band dark hero' }, h('div', { class: 'wrap' },
+      h('div', { class: 'eyebrow' }, 'Overview'),
+      h('div', { class: 'hero-top' }, h('div', { style: 'flex:1;min-width:280px' }, h('h1', {}, 'Every registry, one view.'), h('p', { class: 'lede' }, h('span', {}, busy ? h('span', { class: 'spin' }) : null, busy ? ' ' : null, status))),
+        h('button', { class: 'btn' + (anyIdle && st.mode === 'manual' ? ' primary' : ''), disabled: busy, onclick: () => refreshStats() }, icon('refresh'), anyIdle && st.mode === 'manual' ? 'Collect statistics' : 'Refresh all')),
+      st.mode === 'manual' && anyIdle ? h('div', { class: 'note', style: 'max-width:640px' }, 'Statistics collection is set to manual (server.stats: manual). Press “Collect statistics” to read the registries.') : null,
+      S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : null,
+      t.errors ? h('div', { class: 'note err', style: 'max-width:640px' }, `${t.errors} registr${t.errors === 1 ? 'y' : 'ies'} could not be read. Details are on the cards below.`) : null,
+      h('div', { class: 'bigs' }, big('repos', 'Repositories', t.repos), big('tags', 'Tags', t.tags), big('manifests', 'Manifests', t.manifests),
+        big('stale', 'Stale repositories', t.staleRepos, t.staleRepos ? 'warn' : '', `no update in ${st.staleDays}+ days`)))),
+    h('section', { class: 'band light' }, h('div', { class: 'wrap' },
+      h('div', { class: 'sect-h' }, h('div', {}, h('h2', {}, 'Registries'), h('p', {}, 'Open one to browse, filter and clean up.'))),
+      h('div', { class: 'cards' }, st.registries.map(regCard)))),
+    h('section', { class: 'band dark' }, h('div', { class: 'wrap' },
+      h('div', { class: 'sect-h' }, h('div', {}, h('h2', {}, 'Fleet map'), h('p', {}, 'Where the tags live, and how fresh they are. Select a block to open the repository.'))),
+      fleetMap(st))),
+    h('section', { class: 'band light' }, h('div', { class: 'wrap' },
+      h('div', { class: 'sect-h' }, h('div', {}, h('h2', {}, 'Activity and cleanup'), h('p', {}, 'Age of the last push, largest repositories and what has gone quiet.'))),
+      t.age.some(n => n) ? h('div', { class: 'panel' }, h('h3', {}, 'Repositories by age of last update'),
+        h('div', { class: 'agerow' }, h('span', { class: 'agelabel' }, 'All registries'), ageBar(t.age, st.ageLabels), h('span', { class: 'muted num' }, num(t.age.reduce((a, b) => a + b, 0)))),
+        done.map(r => h('div', { class: 'agerow' }, h('span', { class: 'agelabel', title: r.name }, r.name), ageBar(r.age, st.ageLabels), h('span', { class: 'muted num' }, num(r.age.reduce((a, b) => a + b, 0))))),
+        h('div', { class: 'legend' }, st.ageLabels.map((l, i) => h('span', {}, h('i', { style: `background:${AGE_COLORS[i]}` }), `${l} (${num(t.age[i])})`)))) : null,
+      h('div', { class: 'two' },
+        repoTable('Largest repositories', 'by number of tags', st.top, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Updated', cell: r => when(r.updatedAt) }]),
+        repoTable('Recently updated', 'latest pushes across all registries', st.recent, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Updated', cell: r => when(r.updatedAt) }])),
+      repoTable('Cleanup candidates', `repositories not updated in ${st.staleDays}+ days, oldest first`, st.stale, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Last update', cell: r => when(r.updatedAt) }]))));
+}
+
+// ----- command palette -----
+function openPalette() {
+  const had = $('.pal'); if (had) { $('input', had).focus(); return; }
+  let hits = [], idx = 0, seq = 0, note = '';
+  const input = h('input', { type: 'search', placeholder: 'Search repositories across all registries…', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search repositories' });
+  const list = h('div', { class: 'palres', role: 'listbox' });
+  const close = () => { ov.remove(); document.removeEventListener('keydown', onkey, true); };
+  const choose = x => { close(); S.drawer = null; expandTo(x.repo); go(x.registry, x.repo); };
+  const mark = () => { [...list.children].forEach((c, i) => c.classList.toggle('on', i === idx)); const c = list.children[idx]; if (c && c.scrollIntoView) c.scrollIntoView({ block: 'nearest' }); };
+  const paint = () => {
+    list.replaceChildren(...(hits.length ? hits.map((x, i) => h('div', { class: 'palitem' + (i === idx ? ' on' : ''), role: 'option', onmousemove: () => { if (idx !== i) { idx = i; mark(); } }, onclick: () => choose(x) },
+      icon(x.repo ? 'box' : 'folder'), h('span', { class: 't' }, x.repo || x.label), h('span', { class: 'badge' }, regName(x.registry)))) : [h('div', { class: 'muted', style: 'padding:16px' }, note)]));
+  };
+  const home = () => { hits = S.cfg.registries.map(r => ({ registry: r.id, repo: '', label: 'Open ' + r.name })); idx = 0; note = ''; paint(); };
+  const search = async () => {
+    const q = input.value.trim(); if (q.length < 2) { home(); return; }
+    const my = ++seq;
+    try {
+      const r = await api('search?q=' + encodeURIComponent(q)); if (my !== seq) return;
+      hits = r.hits; idx = 0;
+      const errs = Object.entries(r.errors || {}); note = hits.length ? '' : 'No repositories found' + (errs.length ? ` (${errs.map(([k, v]) => k + ': ' + v).join('; ')})` : '');
+    } catch (e) { if (my !== seq) return; hits = []; note = e.message; }
+    paint();
+  };
+  const onkey = e => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (hits.length) { idx = (idx + (e.key === 'ArrowDown' ? 1 : hits.length - 1)) % hits.length; mark(); } }
+    else if (e.key === 'Enter' && hits[idx]) { e.preventDefault(); choose(hits[idx]); }
+  };
+  input.addEventListener('input', debounce(search, 180));
+  const ov = h('div', { class: 'overlay pal', onmousedown: e => { if (e.target === ov) close(); } },
+    h('div', { class: 'palbox', role: 'dialog', 'aria-label': 'Search' }, input, list, h('div', { class: 'palfoot' }, h('span', {}, '↑↓ navigate'), h('span', {}, '↵ open'), h('span', {}, 'esc close'))));
+  ov._close = close; document.body.append(ov); document.addEventListener('keydown', onkey, true); home(); input.focus();
+}
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 
 // ----- boot -----
@@ -536,5 +645,10 @@ function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTi
   try { S.cfg = await api('config/ui'); } catch (e) { $('#app').textContent = 'Failed to load configuration: ' + e.message; return; }
   document.title = S.cfg.title;
   window.addEventListener('hashchange', route);
+  document.addEventListener('keydown', e => {
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement && document.activeElement.tagName);
+    if ((e.key === 'k' && (e.metaKey || e.ctrlKey)) || (e.key === '/' && !typing)) { e.preventDefault(); openPalette(); }
+    else if (e.key === 'Escape' && S.drawer && !$('.overlay')) closeDrawer();
+  });
   route();
 })();
