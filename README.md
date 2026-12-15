@@ -54,7 +54,8 @@ counts only for GHCR (no cheap per-repository tag count). Helm charts, signature
 are labelled in the inspect panel.
 
 > **Multi-arch images:** the platform manifests of an image index show up as *untagged* manifests (on ACR and GHCR).
-> Deleting them breaks the tagged index. Check the inspect panel of an index before cleaning up "untagged".
+> Deleting them would break the index, so OCILens skips any untagged manifest referenced by an index in the same
+> repository (the delete preview lists them as skipped).
 
 ## Overview dashboard
 
@@ -117,7 +118,7 @@ client id, and set label `azure.workload.identity/use: "true"` **on the pod temp
 
 `GET config/ui` · `GET search?q=` · `GET stats` · `POST stats/refresh` `{registry?}` · `GET registries/{id}/tree[?q=&refresh=1]` ·
 `GET …/repositories/{repo}/tags[?limit=&cursor=]` · `GET …/repositories/{repo}/manifests[?limit=&cursor=]` (ACR) ·
-(listings are **paged**: follow `nextCursor` until it is absent) · `GET …/repositories/{repo}/inspect/{tag|digest}` ·
+(listings are **paged**: follow `nextCursor` until it is absent) · `GET …/repositories/{repo}/inspect?ref={tag|digest}` (or `…/inspect/{tag|digest}`) ·
 `DELETE …/repositories/{repo}/tags/{tag}[?mode=untag|manifest&confirm=]` ·
 `POST …/repositories/{repo}/bulk-delete` `{items:[{tag|digest,mode}],dryRun,confirm}` (worker pool of 5) ·
 `POST …/repositories/{repo}/lock` `{items,locked}` · `GET /healthz` · `GET /readyz`.

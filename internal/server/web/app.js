@@ -74,7 +74,7 @@ function go(reg, path) { const hash = '#/' + encodeURIComponent(reg) + (path ? '
 async function route() {
   clearTimeout(S.statsTimer); S.statsTimer = null; S.enter = true;
   const pal = $('.pal'); if (pal && pal._close) pal._close();
-  const raw = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+  let raw; try { raw = decodeURIComponent(location.hash.replace(/^#\/?/, '')); } catch { location.hash = '#/'; return; }
   if (!raw) { S.home = true; S.reg = null; S.path = ''; S.drawer = null; S.loadToken++; render(); loadStats(); return; }
   S.home = false;
   const parts = raw.split('/');
@@ -368,7 +368,9 @@ async function deleteDialog(mode) {
   }
   function paint() {
     const ok = state.plan.filter(p => p.status === 'planned'), skip = state.plan.filter(p => p.status !== 'planned');
-    const collateral = [...new Set(ok.flatMap(p => p.collateralTags || []))];
+    // The server sees one batch at a time: drop tags selected in other batches.
+    const chosen = new Set(items.map(x => x.tag).filter(Boolean));
+    const collateral = [...new Set(ok.flatMap(p => p.collateralTags || []))].filter(t => !chosen.has(t));
     bodyEl.replaceChildren(...[
       S.view === 'tags' ? h('div', { class: 'row' }, h('label', {}, h('input', { type: 'radio', name: 'm', checked: state.mode === 'untag', disabled: !canUntag, onchange: () => { state.mode = 'untag'; plan(); } }), 'Untag only (keep manifest)'),
         h('label', {}, h('input', { type: 'radio', name: 'm', checked: state.mode === 'manifest', onchange: () => { state.mode = 'manifest'; plan(); } }), 'Delete manifest (removes all its tags)')) : null,
@@ -435,7 +437,7 @@ async function openDrawer(ref, row) {
 }
 async function loadDrawer(ref, row) {
   const d = S.drawer; if (!d) return; d.ref = ref; d.row = row || d.row; d.loading = true; d.err = null; render();
-  try { d.data = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(S.path)}/inspect/${encodeURIComponent(ref)}`); } catch (e) { d.err = e.message; }
+  try { d.data = await api(`registries/${encodeURIComponent(S.reg)}/repositories/${segs(S.path)}/inspect?ref=${encodeURIComponent(ref)}`); } catch (e) { d.err = e.message; }
   d.loading = false; render();
 }
 function cmdLine(text) { return h('div', { class: 'cmd' }, h('code', {}, text), h('button', { class: 'btn ghost icon', onclick: () => copy(text), title: 'Copy' }, icon('copy'))); }

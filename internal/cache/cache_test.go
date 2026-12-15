@@ -40,3 +40,20 @@ func TestErrorsNotCached(t *testing.T) {
 		t.Fatal("error was cached")
 	}
 }
+
+func TestInvalidateDuringLoadIsNotCached(t *testing.T) {
+	c := New[int](time.Minute)
+	started, release := make(chan struct{}), make(chan struct{})
+	go c.Get(context.Background(), "k", false, func(context.Context) (int, error) {
+		close(started)
+		<-release
+		return 1, nil // value read before the change
+	})
+	<-started
+	c.InvalidatePrefix("k")
+	close(release)
+	v, err := c.Get(context.Background(), "k", false, func(context.Context) (int, error) { return 2, nil })
+	if err != nil || v != 2 {
+		t.Fatalf("got %d %v, want the post-invalidation value 2", v, err)
+	}
+}

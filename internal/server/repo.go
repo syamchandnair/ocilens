@@ -31,24 +31,9 @@ func (s *Server) handleRepo(w http.ResponseWriter, r *http.Request) {
 	if g == nil {
 		return
 	}
-	id, rest := r.PathValue("reg"), r.PathValue("rest")
-	var repo, action, arg string
-	switch {
-	case strings.HasSuffix(rest, "/tags"):
-		repo, action = strings.TrimSuffix(rest, "/tags"), "tags"
-	case strings.HasSuffix(rest, "/manifests"):
-		repo, action = strings.TrimSuffix(rest, "/manifests"), "manifests"
-	case strings.HasSuffix(rest, "/bulk-delete"):
-		repo, action = strings.TrimSuffix(rest, "/bulk-delete"), "bulk-delete"
-	case strings.HasSuffix(rest, "/lock"):
-		repo, action = strings.TrimSuffix(rest, "/lock"), "lock"
-	case strings.Contains(rest, "/inspect/"):
-		i := strings.LastIndex(rest, "/inspect/")
-		repo, action, arg = rest[:i], "inspect", rest[i+len("/inspect/"):]
-	case strings.Contains(rest, "/tags/"):
-		i := strings.LastIndex(rest, "/tags/")
-		repo, action, arg = rest[:i], "tag", rest[i+len("/tags/"):]
-	default:
+	id := r.PathValue("reg")
+	repo, action, arg, ok := parseRepoRoute(r.Method, r.PathValue("rest"), r.URL.Query().Get("ref"))
+	if !ok {
 		writeErr(w, 404, "unknown route")
 		return
 	}
@@ -77,6 +62,41 @@ func (s *Server) handleRepo(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST, DELETE")
 		writeErr(w, 405, "method not allowed")
 	}
+}
+
+var repoActions = map[string]bool{"tags": true, "manifests": true, "bulk-delete": true, "lock": true}
+
+// parseRepoRoute splits {repo...}/<action>[/<arg>] from the right. Repository
+// names may contain segments such as "inspect" or "tags", and tags may be named
+// like actions, so segments are matched at their exact position and the method
+// breaks ties: DELETE .../tags/{tag} is always a tag, GET .../inspect/{ref}
+// is an inspect unless the last segment is a listing. GET .../inspect?ref=
+// is the unambiguous inspect form.
+func parseRepoRoute(method, rest, ref string) (repo, action, arg string, ok bool) {
+	i := strings.LastIndex(rest, "/")
+	if i <= 0 {
+		return "", "", "", false
+	}
+	head, last := rest[:i], rest[i+1:]
+	var head2, prev string
+	if j := strings.LastIndex(head, "/"); j > 0 {
+		head2, prev = head[:j], head[j+1:]
+	}
+	switch {
+	case method == http.MethodDelete && prev == "tags":
+		return head2, "tag", last, true
+	case method == http.MethodGet && last == "inspect" && ref != "":
+		return head, "inspect", ref, true
+	case method == http.MethodGet && prev == "inspect" && last != "tags" && last != "manifests":
+		return head2, "inspect", last, true
+	case repoActions[last]:
+		return head, last, "", true
+	case prev == "inspect":
+		return head2, "inspect", last, true
+	case prev == "tags":
+		return head2, "tag", last, true
+	}
+	return "", "", "", false
 }
 
 // pageParams reads limit/cursor. The cursor is opaque to clients and is
@@ -253,6 +273,9 @@ type resolver struct {
 
 	once      sync.Once
 	ferr      error
+	idxOnce   sync.Once
+	idxErr    error
+	children  map[string]bool // digests referenced by an image index in the repo
 	byName    map[string]registry.Tag
 	byDigest  map[string][]string
 	lockedMan map[string]bool
@@ -283,6 +306,58 @@ func (rs *resolver) full() {
 func is404(err error) bool {
 	var ae *registry.APIError
 	return errors.As(err, &ae) && ae.Status == 404
+}
+
+func isIndex(mediaType string) bool {
+	return strings.Contains(mediaType, "index") || strings.Contains(mediaType, "manifest.list")
+}
+
+// indexChild reports whether digest is a platform manifest referenced by an
+// image index in the repository. Only untagged manifests are checked, and the
+// index manifests are read once per request.
+func (rs *resolver) indexChild(digest string) (bool, error) {
+	rs.idxOnce.Do(func() {
+		rs.children = map[string]bool{}
+		if !rs.g.p.Info().Capabilities.ManifestListing {
+			return // untagged manifests are not listable, so none can be selected
+		}
+		ms, err := rs.g.p.Manifests(rs.ctx, rs.repo)
+		if err != nil {
+			rs.idxErr = err
+			return
+		}
+		var (
+			mu  sync.Mutex
+			wg  sync.WaitGroup
+			sem = make(chan struct{}, 8)
+		)
+		for _, m := range ms {
+			// Listings without a media type (GHCR) leave it unknown: read tagged ones.
+			if !isIndex(m.MediaType) && (m.MediaType != "" || len(m.Tags) == 0) {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(d string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				md, err := rs.g.p.Manifest(rs.ctx, rs.repo, d)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					if rs.idxErr == nil {
+						rs.idxErr = err
+					}
+					return
+				}
+				for _, c := range md.Manifests {
+					rs.children[c.Digest] = true
+				}
+			}(m.Digest)
+		}
+		wg.Wait()
+	})
+	return rs.children[digest], rs.idxErr
 }
 
 // tag returns the current state of a tag; found=false if it no longer exists.
@@ -325,8 +400,27 @@ func (rs *resolver) manifest(digest string) (tags []string, locked bool, err err
 // runDeletes resolves each item against current registry state (lock state,
 // digest, shared-manifest collateral) and then executes with 5 workers.
 func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, items []item, dry bool) []result {
-	ctx := r.Context()
+	ctx := registry.WithTagMemo(r.Context())
 	rs := &resolver{s: s, ctx: ctx, id: id, repo: repo, g: g}
+	// One delete per digest: selected tags that share a manifest must not
+	// race to delete it twice (the loser would see 404 and report failure).
+	type once struct {
+		sync.Once
+		err error
+	}
+	var omu sync.Mutex
+	onces := map[string]*once{}
+	deleteOnce := func(digest string) (first bool, err error) {
+		omu.Lock()
+		o := onces[digest]
+		if o == nil {
+			o = &once{}
+			onces[digest] = o
+		}
+		omu.Unlock()
+		o.Do(func() { first = true; o.err = g.p.DeleteManifest(ctx, repo, digest) })
+		return first, o.err
+	}
 	selected := map[string]bool{}
 	for _, it := range items {
 		if it.Tag != "" {
@@ -372,6 +466,17 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 					res.Status, res.Error = "skipped", "manifest is locked"
 					return
 				}
+				if len(tags) == 0 {
+					parent, err := rs.indexChild(digest)
+					if err != nil {
+						res.Status, res.Error = "failed", "could not check image indexes: "+err.Error()
+						return
+					}
+					if parent {
+						res.Status, res.Error = "skipped", "platform manifest of a multi-arch image index (deleting it would break that image)"
+						return
+					}
+				}
 				for _, n := range tags {
 					if !selected[n] {
 						res.CollateralTags = append(res.CollateralTags, n)
@@ -387,7 +492,15 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 			action, target := "UNTAG", it.Tag
 			if it.Mode == "manifest" {
 				action, target = "DELETE_MANIFEST", digest
-				err = g.p.DeleteManifest(ctx, repo, digest)
+				var first bool
+				if first, err = deleteOnce(digest); !first {
+					if err != nil {
+						res.Status, res.Error = "failed", err.Error()
+					} else {
+						res.Status = "ok" // removed together with another selected tag
+					}
+					return
+				}
 			} else {
 				err = g.p.DeleteTag(ctx, repo, it.Tag)
 			}

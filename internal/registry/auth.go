@@ -29,14 +29,19 @@ func (a TokenAuth) Authorize(ctx context.Context, hc *http.Client, ch Challenge)
 		}
 		return basic, time.Time{}, nil
 	}
-	q := url.Values{}
+	realm, err := url.Parse(ch.Realm)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("invalid token realm %q: %w", ch.Realm, err)
+	}
+	q := realm.Query() // keep parameters the realm already carries
 	if ch.Service != "" {
 		q.Set("service", ch.Service)
 	}
 	if ch.Scope != "" {
 		q.Set("scope", ch.Scope)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ch.Realm+"?"+q.Encode(), nil)
+	realm.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm.String(), nil)
 	if err != nil {
 		return "", time.Time{}, err
 	}

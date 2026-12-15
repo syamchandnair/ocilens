@@ -15,6 +15,7 @@ type entry[V any] struct {
 	at      time.Time
 	done    chan struct{}
 	loading bool
+	stale   bool // invalidated while loading: the result must not be cached
 }
 
 type Cache[V any] struct {
@@ -58,8 +59,11 @@ func (c *Cache[V]) Get(ctx context.Context, key string, fresh bool, load func(co
 		cancel()
 
 		c.mu.Lock()
-		if err != nil {
-			delete(c.m, key)
+		if err != nil || e.stale {
+			if c.m[key] == e {
+				delete(c.m, key)
+			}
+			e.loading = false
 		} else {
 			e.val, e.at, e.loading = v, time.Now(), false
 		}
@@ -74,7 +78,12 @@ func (c *Cache[V]) InvalidatePrefix(prefix string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, e := range c.m {
-		if !e.loading && strings.HasPrefix(k, prefix) {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if e.loading {
+			e.stale = true // the in-flight load predates the change
+		} else {
 			delete(c.m, k)
 		}
 	}
