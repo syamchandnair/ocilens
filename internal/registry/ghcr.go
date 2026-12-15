@@ -266,13 +266,17 @@ func (g *GHCR) DeleteManifest(ctx context.Context, repo, digest string) error {
 		return err
 	}
 	id, ok := g.ids.Load(repo + "@" + digest)
-	if !ok { // not seen yet: one pass over the versions fills the id cache
-		if _, err := g.versions(ctx, repo, "", 1<<30, func(ghVersion) int { return 0 }); err != nil {
+	// Not seen yet: page through the versions (each call is time-boxed by
+	// PageBudget, so follow its cursor) until the id is known or pages run out.
+	for cursor := ""; !ok; {
+		next, err := g.versions(ctx, repo, cursor, 1<<30, func(ghVersion) int { return 0 })
+		if err != nil {
 			return err
 		}
-		if id, ok = g.ids.Load(repo + "@" + digest); !ok {
+		if id, ok = g.ids.Load(repo + "@" + digest); !ok && next == "" {
 			return &APIError{Status: 404, Message: "manifest not found"}
 		}
+		cursor = next
 	}
 	if err := g.api.expect(ctx, http.MethodDelete, base+"/versions/"+strconv.FormatInt(id.(int64), 10)); err != nil {
 		return err

@@ -91,6 +91,14 @@ func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*Ta
 		return nil, err
 	}
 	names := r.Tags
+	if cursor != "" { // registry ignored last: resume after the cursor ourselves
+		for i, n := range names {
+			if n == cursor {
+				names = names[i+1:]
+				break
+			}
+		}
+	}
 	more := len(names) >= limit
 	if len(names) > limit { // registry ignored n
 		names, more = names[:limit], true
@@ -284,17 +292,12 @@ func (o *OCI) DeleteTag(ctx context.Context, repo, tag string) error {
 	if err == nil || !errors.As(err, &ae) || (ae.Status != 400 && ae.Status != 405 && ae.Status != 404) {
 		return err
 	}
-	tags, terr := o.Tags(ctx, repo)
-	if terr != nil {
+	digest, derr := o.headDigest(ctx, repo, tag)
+	if derr != nil || digest == "" {
 		return err
 	}
-	var digest string
-	for _, t := range tags {
-		if t.Name == tag {
-			digest = t.Digest
-		}
-	}
-	if digest == "" {
+	tags, terr := tagsMemo(ctx, repo, o.Tags) // one listing per bulk request
+	if terr != nil {
 		return err
 	}
 	for _, t := range tags {
@@ -303,6 +306,42 @@ func (o *OCI) DeleteTag(ctx context.Context, repo, tag string) error {
 		}
 	}
 	return o.DeleteManifest(ctx, repo, digest)
+}
+
+type tagMemoKey struct{}
+
+type tagMemoEntry struct {
+	once sync.Once
+	tags []Tag
+	err  error
+}
+
+type tagMemo struct {
+	mu sync.Mutex
+	m  map[string]*tagMemoEntry
+}
+
+// WithTagMemo returns a context in which full tag listings needed by
+// DeleteTag's fallback are fetched at most once per repository, so a bulk
+// request does not list the repository once per item.
+func WithTagMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tagMemoKey{}, &tagMemo{m: map[string]*tagMemoEntry{}})
+}
+
+func tagsMemo(ctx context.Context, repo string, list func(context.Context, string) ([]Tag, error)) ([]Tag, error) {
+	tm, _ := ctx.Value(tagMemoKey{}).(*tagMemo)
+	if tm == nil {
+		return list(ctx, repo)
+	}
+	tm.mu.Lock()
+	e := tm.m[repo]
+	if e == nil {
+		e = &tagMemoEntry{}
+		tm.m[repo] = e
+	}
+	tm.mu.Unlock()
+	e.once.Do(func() { e.tags, e.err = list(ctx, repo) })
+	return e.tags, e.err
 }
 
 func (o *OCI) DeleteManifest(ctx context.Context, repo, digest string) error {

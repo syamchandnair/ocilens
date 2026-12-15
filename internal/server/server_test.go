@@ -36,9 +36,11 @@ type fakeACR struct {
 	throttled bool // first _tags call returns 429
 	exchanges int
 	deleted   []string
-	perPage   int           // >0: paginate _tags with Link headers
-	delay     time.Duration // per _tags list page
-	listCalls int           // number of full-list _tags GETs
+	perPage   int                 // >0: paginate _tags with Link headers
+	delay     time.Duration       // per _tags list page
+	listCalls int                 // number of full-list _tags GETs
+	index     map[string][]string // image index digest -> platform manifest digests
+	untagged  map[string][]string // repo -> untagged manifest digests
 }
 
 func jwt(exp time.Time) string {
@@ -194,10 +196,30 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					tags = append(tags, u.name)
 				}
 			}
+			mt := "application/vnd.oci.image.manifest.v1+json"
+			if f.index[t.digest] != nil {
+				mt = "application/vnd.oci.image.index.v1+json"
+			}
 			out = append(out, map[string]any{"digest": t.digest, "imageSize": 1000, "architecture": "amd64", "os": "linux", "tags": tags,
-				"mediaType": "application/vnd.oci.image.manifest.v1+json", "createdTime": t.created})
+				"mediaType": mt, "createdTime": t.created})
+		}
+		for _, d := range f.untagged[repo] {
+			out = append(out, map[string]any{"digest": d, "tags": []string{}, "mediaType": "application/vnd.oci.image.manifest.v1+json"})
 		}
 		js(map[string]any{"manifests": out})
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v2/") && strings.Contains(path, "/manifests/"):
+		dg := path[strings.LastIndex(path, "/")+1:]
+		children, ok := f.index[dg]
+		if !ok {
+			w.WriteHeader(404)
+			return
+		}
+		var ms []map[string]any
+		for _, c := range children {
+			ms = append(ms, map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": c, "size": 500})
+		}
+		w.Header().Set("Docker-Content-Digest", dg)
+		js(map[string]any{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": ms})
 	case r.Method == http.MethodDelete && strings.Contains(path, "/manifests/"):
 		repo, dg, _ := strings.Cut(strings.TrimPrefix(path, "/v2/"), "/manifests/")
 		var keep []*fakeTag
@@ -713,5 +735,58 @@ func TestReadyzHidesUpstreamErrors(t *testing.T) {
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 503 || strings.Contains(string(b), "secret") || !strings.Contains(string(b), `"r":"unreachable"`) {
 		t.Fatalf("readyz %d %s", resp.StatusCode, b)
+	}
+}
+
+func TestManifestDeleteOncePerDigest(t *testing.T) {
+	e := setup(t, true, false)
+	// v2 and v2-alias share one manifest: both selected, one delete, both ok.
+	code, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/platform/api/bulk-delete",
+		map[string]any{"items": []map[string]string{{"tag": "v2", "mode": "manifest"}, {"tag": "v2-alias", "mode": "manifest"}}})
+	if code != 200 || fmt.Sprint(out["summary"]) != "map[ok:2]" {
+		t.Fatalf("bulk: %d %v", code, out)
+	}
+	n := 0
+	for _, d := range e.f.deleted {
+		if strings.Contains(d, "@") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("manifest deletes: %v", e.f.deleted)
+	}
+}
+
+func TestUntaggedIndexChildrenAreSkipped(t *testing.T) {
+	e := setup(t, true, false)
+	e.f.mu.Lock()
+	e.f.repos["tools/cli"] = append(e.f.repos["tools/cli"], &fakeTag{"multi", dg('9'), time.Now(), false})
+	e.f.index = map[string][]string{dg('9'): {dg('7'), dg('8')}}
+	e.f.untagged = map[string][]string{"tools/cli": {dg('7'), dg('8'), dg('6')}}
+	e.f.mu.Unlock()
+	code, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/tools/cli/bulk-delete",
+		map[string]any{"items": []map[string]string{{"digest": dg('7')}, {"digest": dg('6')}}})
+	if code != 200 {
+		t.Fatalf("bulk: %d %v", code, out)
+	}
+	res := out["results"].([]any)
+	if st := res[0].(map[string]any)["status"]; st != "skipped" {
+		t.Fatalf("platform manifest of an index must be skipped: %v", res[0])
+	}
+	if st := res[1].(map[string]any)["status"]; st != "ok" {
+		t.Fatalf("orphan manifest must be deleted: %v", res[1])
+	}
+}
+
+func TestRouteWithActionLikeSegments(t *testing.T) {
+	e := setup(t, true, false)
+	e.f.mu.Lock()
+	e.f.repos["tools/inspect/web"] = []*fakeTag{{"v1", dg('2'), time.Now(), false}, {"lock", dg('3'), time.Now(), false}}
+	e.f.mu.Unlock()
+	if code, out := call(t, "DELETE", e.ts.URL+"/api/v1/registries/prod/repositories/tools/inspect/web/tags/v1", nil); code != 200 {
+		t.Fatalf("delete tag in repo with an inspect segment: %d %v", code, out)
+	}
+	if code, out := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/tools/inspect/web/tags", nil); code != 200 || len(out["tags"].([]any)) != 1 {
+		t.Fatalf("list tags: %d %v", code, out)
 	}
 }
