@@ -1,11 +1,14 @@
 # The UI is plain embedded JS/CSS (internal/server/web): no Node stage needed.
-FROM golang:1.23-alpine AS build
+# Cross-compiles on the build host for every target platform (no emulation needed for multi-arch builds).
+FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /ocilens ./cmd/ocilens
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /ocilens ./cmd/ocilens
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /ocilens /ocilens

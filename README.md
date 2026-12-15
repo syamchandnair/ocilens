@@ -21,6 +21,41 @@ docker build -t ocilens . ; go test -race ./...
 ```
 See `config.example.yaml` (every option commented), `deploy/docker-compose.yml`, `deploy/kubernetes/`.
 
+### Released image and Helm chart (GitHub Container Registry)
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: tests, then a multi-arch image (`linux/amd64`,
+`linux/arm64`) and the Helm chart, both on GHCR. New packages start **private**; make them public in each package's
+settings for anonymous pulls.
+
+```bash
+docker run -p 8080:8080 -v $PWD/config.yaml:/etc/ocilens/config.yaml:ro ghcr.io/syamchandnair/ocilens:X.Y.Z
+
+helm install ocilens oci://ghcr.io/syamchandnair/charts/ocilens --version X.Y.Z \
+  -n platform-tools --create-namespace -f my-values.yaml
+```
+The chart (`deploy/helm/ocilens`) renders `config:` from values into a ConfigMap (or use `existingConfigMap`),
+takes secrets through `envFrom` for `${VAR}` references, and has `azureWorkloadIdentity.enabled/clientId` for ACR
+with Workload Identity. `ci.yml` runs vet, race tests and `helm lint` on every push and pull request.
+
+## Registry types
+
+| type | listing | tag times | untagged manifests | delete | locks |
+|---|---|---|---|---|---|
+| `acr` | ACR API | yes | yes | tag or manifest | yes |
+| `ghcr` with owner + token | GitHub Packages API | yes | yes | manifest (package version) | — |
+| `ghcr` without token | `repositories:` list | — | — | — | — |
+| `oci` | `/v2/_catalog` or `repositories:` | — | — | by digest | — |
+
+**GHCR:** the registry has no `/v2/_catalog`, so OCILens lists the owner's container packages through the GitHub
+REST API, and reads each package's versions (one version = one manifest, with its tags and times). That API needs a
+*classic* PAT with `read:packages` (`delete:packages` to delete). GHCR cannot remove a single tag, only a whole
+version, so deletes always remove the manifest with all its tags. Folder tiles and the dashboard show repository
+counts only for GHCR (no cheap per-repository tag count). Helm charts, signatures and SBOMs stored as OCI artifacts
+are labelled in the inspect panel.
+
+> **Multi-arch images:** the platform manifests of an image index show up as *untagged* manifests (on ACR and GHCR).
+> Deleting them breaks the tagged index. Check the inspect panel of an index before cleaning up "untagged".
+
 ## Overview dashboard
 
 The landing page (`#/`, also the **OCILens** logo and the *All registries* entry in the switcher) consolidates every
@@ -93,7 +128,7 @@ Subpath hosting: set `server.basePath` or let the Ingress send `X-Forwarded-Pref
 ## Extending: add a registry type
 
 Implement `registry.Provider` (`internal/registry/provider.go`), advertise what you support in `Capabilities`
-(the UI adapts), and register it in `registry.New`. `OCI` is the reference implementation; `ACR` embeds it.
+(the UI adapts), and register it in `registry.New`. `OCI` is the reference implementation; `ACR` and `GHCR` embed it.
 
 ## Known limits
 
@@ -106,6 +141,8 @@ Implement `registry.Provider` (`internal/registry/provider.go`), advertise what 
   offered as a button). The repository *catalog* (folder tree) is still loaded in full and cached; tens of thousands of
   repositories are fine, millions are not.
 * Generic OCI tag listing does one `HEAD` per tag (no timestamps/sizes — those need the ACR API).
-* The generic OCI provider is covered by shared client tests only; validate against your registry (Harbor, GHCR, `registry:2`) before relying on it.
+* The generic OCI provider is covered by shared client tests only; validate against your registry (Harbor, `registry:2`) before relying on it.
+* GHCR: the read path was checked against public images on ghcr.io (tags, multi-arch index, Helm chart artifact) with
+  anonymous tokens; the GitHub Packages API part (listing, versions, deletes) is tested against a fake only.
 * ACR calls were tested against a faithful fake (bearer challenge, Entra exchange, Link pagination, 429 retry,
   locks), **not** a live registry — try it read-only against a non-production ACR first.

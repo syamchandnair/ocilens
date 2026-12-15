@@ -52,7 +52,26 @@ registries:
     password: "${DEV_ACR_TOKEN}"
     allowDelete: true
 
-  # Any OCI / Docker Registry v2 endpoint (Harbor, GHCR, registry:2 ...). Read + delete by digest.
+  # GitHub Container Registry. Repositories, timestamps, untagged manifests and deletes go through
+  # the GitHub Packages API: use a *classic* personal access token with read:packages
+  # (+ delete:packages for deletes). owner is the user or organization whose packages are listed.
+  - id: github
+    name: GitHub packages
+    type: ghcr            # url defaults to https://ghcr.io
+    owner: my-org
+    username: my-github-user
+    password: "${GHCR_TOKEN}"
+    allowDelete: false
+    # apiUrl: https://github.example.com/api/v3   # GitHub Enterprise Server
+
+  # Public GHCR images without a token: list the repositories (read-only, no timestamps).
+  - id: ghcr-public
+    name: Public images
+    type: ghcr
+    repositories: [stefanprodan/podinfo, stefanprodan/charts/podinfo]
+
+  # Any OCI / Docker Registry v2 endpoint (Harbor, registry:2 ...). Read + delete by digest.
+  # `repositories: [...]` replaces /v2/_catalog for registries that do not offer it.
   - id: local
     name: Local registry
     type: oci

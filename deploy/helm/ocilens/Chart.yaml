@@ -1,0 +1,9 @@
+apiVersion: v2
+name: ocilens
+description: Multi-registry explorer for container registries (Azure Container Registry, GHCR, any OCI registry)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/syamchandnair/ocilens
+sources: [https://github.com/syamchandnair/ocilens]
+keywords: [oci, container-registry, acr, ghcr, docker]

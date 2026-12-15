@@ -43,7 +43,7 @@ type Auth struct {
 type Registry struct {
 	ID                 string `yaml:"id"`
 	Name               string `yaml:"name"`
-	Type               string `yaml:"type"` // acr | oci
+	Type               string `yaml:"type"` // acr | oci | ghcr
 	URL                string `yaml:"url"`
 	AuthType           string `yaml:"authType"` // none | basic | token | default_azure_credential | workload_identity | managed_identity | client_secret | azure_cli
 	Username           string `yaml:"username"`
@@ -55,6 +55,13 @@ type Registry struct {
 	AllowDelete        bool   `yaml:"allowDelete"`
 	RequireConfirm     bool   `yaml:"requireConfirm"`
 	InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
+	// Owner is the GitHub user or organization whose packages a ghcr registry lists.
+	Owner string `yaml:"owner"`
+	// APIURL is the GitHub REST API base for ghcr (default https://api.github.com).
+	APIURL string `yaml:"apiUrl"`
+	// Repositories is a fixed repository list, used instead of the registry's own
+	// listing (for registries without /v2/_catalog, or to show only some repositories).
+	Repositories []string `yaml:"repositories"`
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -170,6 +177,9 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("duplicate registry id %q", r.ID)
 		}
 		seen[r.ID] = true
+		if r.URL == "" && r.Type == "ghcr" {
+			r.URL = "https://ghcr.io"
+		}
 		if r.URL == "" {
 			return fmt.Errorf("registry %q: url is required", r.ID)
 		}
@@ -180,10 +190,21 @@ func (c *Config) normalize() error {
 			r.Type = "oci"
 			if strings.Contains(r.URL, ".azurecr.") {
 				r.Type = "acr"
+			} else if strings.Contains(r.URL, "ghcr.io") {
+				r.Type = "ghcr"
 			}
 		}
-		if r.Type != "acr" && r.Type != "oci" {
-			return fmt.Errorf("registry %q: type %q is not acr|oci", r.ID, r.Type)
+		if r.Type != "acr" && r.Type != "oci" && r.Type != "ghcr" {
+			return fmt.Errorf("registry %q: type %q is not acr|oci|ghcr", r.ID, r.Type)
+		}
+		if r.Type == "ghcr" {
+			r.Owner = strings.ToLower(r.Owner)
+			if r.Owner == "" && len(r.Repositories) == 0 {
+				return fmt.Errorf("registry %q: ghcr needs owner (a GitHub user or organization) or a repositories list", r.ID)
+			}
+			if r.APIURL == "" {
+				r.APIURL = "https://api.github.com"
+			}
 		}
 	}
 	return nil

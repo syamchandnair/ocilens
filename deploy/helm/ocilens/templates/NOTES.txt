@@ -1,0 +1,14 @@
+OCILens is starting.
+{{- if .Values.ingress.enabled }}
+Open: http{{ if .Values.ingress.tls }}s{{ end }}://{{ (index .Values.ingress.hosts 0).host }}/
+{{- else }}
+Try it locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ocilens.fullname" . }} 8080:{{ .Values.service.port }}
+  then open http://localhost:8080/
+{{- end }}
+{{- if not .Values.config.registries }}
+No registries are configured yet: set `config.registries` (see values.yaml).
+{{- end }}
+{{- if and (eq (toString .Values.config.auth.mode) "none") .Values.ingress.enabled }}
+WARNING: auth.mode is none and the ingress is enabled. Put OCILens behind an authenticating proxy or use auth.mode basic|proxy.
+{{- end }}

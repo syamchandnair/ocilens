@@ -41,6 +41,18 @@ func (o *OCI) Repositories(ctx context.Context) ([]string, error) {
 	return o.catalog(ctx, "/v2/_catalog?n=1000")
 }
 
+// staticOCI is a generic OCI registry whose repositories come from configuration.
+type staticOCI struct {
+	*OCI
+	repos []string
+}
+
+func (s *staticOCI) Repositories(ctx context.Context) ([]string, error) {
+	out := append([]string(nil), s.repos...)
+	sort.Strings(out)
+	return out, nil
+}
+
 func (o *OCI) catalog(ctx context.Context, first string) ([]string, error) {
 	var all []string
 	for next, pages := first, 0; next != "" && pages < 1000; pages++ {

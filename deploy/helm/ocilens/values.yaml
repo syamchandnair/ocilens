@@ -1,0 +1,87 @@
+# Default values for OCILens.
+
+image:
+  repository: ghcr.io/syamchandnair/ocilens
+  tag: ""            # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+replicaCount: 1      # each replica collects dashboard statistics on its own; 1 keeps registry API calls down
+
+# OCILens configuration (written to /etc/ocilens/config.yaml). ${VAR} references are expanded at
+# startup from the container environment: put secrets in a Secret and list it in envFrom.
+# See config.example.yaml in the repository for every option.
+config:
+  server:
+    port: 8080
+    title: OCILens
+  auth:
+    mode: none         # none | basic | proxy (behind oauth2-proxy or similar)
+  registries: []
+  # - id: prod
+  #   name: Production ACR
+  #   url: https://myprod.azurecr.io
+  #   authType: workload_identity
+  #   allowDelete: false
+  # - id: gh
+  #   name: GitHub packages
+  #   type: ghcr
+  #   owner: my-org
+  #   username: my-user
+  #   password: ${GHCR_TOKEN}   # classic PAT: read:packages (+ delete:packages)
+
+# Use an existing ConfigMap (key config.yaml) instead of rendering `config` above.
+existingConfigMap: ""
+
+# Extra environment, e.g. secrets referenced from the config as ${VAR}.
+env: []
+envFrom: []
+# - secretRef:
+#     name: ocilens-secrets
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Azure Workload Identity: labels the pod and annotates the service account with the client id
+# of a user-assigned managed identity federated with this service account.
+azureWorkloadIdentity:
+  enabled: false
+  clientId: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: ocilens.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

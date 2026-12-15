@@ -39,8 +39,12 @@ func New(rc config.Registry) (Provider, error) {
 	hc := &http.Client{Transport: tr, Timeout: 90 * time.Second}
 
 	var auth Authenticator
+	if rc.Type == "ghcr" && rc.AuthType == "" && rc.Password != "" {
+		rc.AuthType = "token" // a PAT works for both the registry and the Packages API
+	}
 	switch rc.AuthType {
 	case "", "none":
+		auth = TokenAuth{} // anonymous: public registries still hand out pull tokens
 	case "basic", "token":
 		auth = TokenAuth{Username: rc.Username, Password: rc.Password}
 	case "default_azure_credential", "workload_identity", "managed_identity", "client_secret", "azure_cli":
@@ -62,8 +66,22 @@ func New(rc config.Registry) (Provider, error) {
 
 	info := Info{ID: rc.ID, Name: rc.Name, Host: u.Host}
 	c := NewClient(u, hc, auth)
-	if rc.Type == "acr" {
+	switch rc.Type {
+	case "acr":
 		return NewACR(info, c), nil
+	case "ghcr":
+		var api *ghAPI
+		if rc.Owner != "" && rc.Password != "" {
+			if api, err = newGHAPI(rc.APIURL, hc, rc.Password); err != nil {
+				return nil, fmt.Errorf("registry %q: %w", rc.ID, err)
+			}
+		} else if len(rc.Repositories) == 0 {
+			return nil, fmt.Errorf("registry %q: ghcr without a token cannot list repositories; set password (a PAT with read:packages) or a repositories list", rc.ID)
+		}
+		return NewGHCR(info, c, api, rc.Owner, rc.Repositories), nil
+	}
+	if len(rc.Repositories) > 0 {
+		return &staticOCI{OCI: NewOCI(info, c), repos: rc.Repositories}, nil
 	}
 	return NewOCI(info, c), nil
 }

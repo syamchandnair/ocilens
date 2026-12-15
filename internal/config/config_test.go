@@ -40,3 +40,20 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseGHCR(t *testing.T) {
+	c, err := Parse([]byte("registries:\n  - {id: gh, type: ghcr, owner: Acme}\n  - {id: pub, url: ghcr.io, repositories: [a/b]}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh, pub := c.Registries[0], c.Registries[1]
+	if gh.URL != "https://ghcr.io" || gh.Owner != "acme" || gh.APIURL != "https://api.github.com" {
+		t.Fatalf("ghcr defaults: %+v", gh)
+	}
+	if pub.Type != "ghcr" || len(pub.Repositories) != 1 {
+		t.Fatalf("type inferred from url: %+v", pub)
+	}
+	if _, err := Parse([]byte("registries:\n  - {id: gh, type: ghcr}")); err == nil {
+		t.Fatal("ghcr without owner or repositories must fail")
+	}
+}

@@ -451,9 +451,10 @@ function drawer() {
   if (m) {
     body.push(h('h3', {}, 'Summary'), h('dl', { class: 'kv' },
       h('dt', {}, 'Digest'), h('dd', { class: 'mono' }, m.digest, ' ', h('button', { class: 'btn ghost icon', onclick: () => copy(m.digest) }, icon('copy'))),
-      h('dt', {}, 'Media type'), h('dd', { class: 'mono' }, m.mediaType), m.artifactType ? [h('dt', {}, 'Artifact'), h('dd', { class: 'mono' }, m.artifactType)] : null,
+      h('dt', {}, 'Media type'), h('dd', { class: 'mono' }, m.mediaType), artifactKind(m) ? [h('dt', {}, 'Kind'), h('dd', {}, h('span', { class: 'badge ro' }, artifactKind(m)))] : null, m.artifactType ? [h('dt', {}, 'Artifact'), h('dd', { class: 'mono' }, m.artifactType)] : null,
       m.os ? [h('dt', {}, 'Platform'), h('dd', {}, `${m.os}/${m.architecture}`)] : null,
       h('dt', {}, 'Compressed size'), h('dd', {}, fmtSize(m.totalSize)), m.created ? [h('dt', {}, 'Built'), h('dd', {}, new Date(m.created).toLocaleString())] : null));
+    if (artifactKind(m) === 'Helm chart') body.push(h('h3', {}, 'Helm'), cmdLine(isDigest ? `helm pull oci://${pullBase()}@${d.ref}` : `helm pull oci://${pullBase()} --version ${d.ref}`), cmdLine(isDigest ? `helm show values oci://${pullBase()}@${d.ref}` : `helm show values oci://${pullBase()} --version ${d.ref}`));
     if (m.manifests && m.manifests.length) {
       body.push(h('h3', {}, `Platforms (${m.manifests.length})`), h('div', { class: 'note' }, 'This is an image index. Deleting it by manifest removes the index; per-platform manifests are separate digests.'),
         h('table', {}, h('tbody', {}, m.manifests.map(x => h('tr', {}, h('td', {}, x.platform ? `${x.platform.os}/${x.platform.architecture}${x.platform.variant ? '/' + x.platform.variant : ''}` : (x.artifactType || 'artifact')),
@@ -477,6 +478,15 @@ function drawer() {
   return h('div', {}, h('div', { class: 'scrim' + (first ? ' enter' : ''), onmousedown: closeDrawer }), h('div', { class: 'drawer' + (first ? ' enter' : ''), role: 'dialog', 'aria-label': 'Inspect ' + d.ref }, body));
 }
 function closeDrawer() { S.drawer = null; render(); }
+// Recognisable non-image artifacts stored in OCI registries.
+function artifactKind(m) {
+  const t = (m.artifactType || '') + ' ' + ((m.config && m.config.mediaType) || '');
+  if (/helm/.test(t)) return 'Helm chart';
+  if (/sigstore|cosign|notary|signature/.test(t)) return 'Signature';
+  if (/sbom|spdx|cyclonedx/.test(t)) return 'SBOM';
+  if (/wasm/.test(t)) return 'Wasm module';
+  return '';
+}
 function cleanStep(s) { return s.replace(/^\/bin\/sh -c #\(nop\)\s*/, '').replace(/^\/bin\/sh -c /, 'RUN ').replace(/\s+/g, ' ').slice(0, 400); }
 
 // ----- overview dashboard -----
@@ -517,7 +527,7 @@ function regCard(st) {
       h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || (st.state === 'error' && !st.repos) ? '—' : num(st.repos || st.total)), h('div', { class: 'muted' }, 'repositories')),
       st.detail ? [h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.tags ? '—' : num(st.tags)), h('div', { class: 'muted' }, 'tags')),
         h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.manifests ? '—' : num(st.manifests)), h('div', { class: 'muted' }, 'manifests'))] : null),
-    !st.detail ? h('div', { class: 'muted', style: 'font-size:12.5px' }, 'Generic OCI registries expose repository names only; tag and manifest counts need ACR.') : null,
+    !st.detail ? h('div', { class: 'muted', style: 'font-size:12.5px' }, st.type === 'ghcr' ? 'Repository names only here; open a repository for its tags and history.' : 'Generic OCI registries expose repository names only; tag and manifest counts need ACR.') : null,
     busy ? h('div', {}, h('div', { class: 'progress' }, h('span', { style: `width:${pct}%` })), h('div', { class: 'muted', style: 'font-size:12.5px' }, st.total ? `Reading repositories ${num(st.done)} / ${num(st.total)}` : 'Listing repositories…')) : null,
     st.detail && st.state === 'done' ? [ageBar(st.age, S.stats.ageLabels), h('div', { class: 'muted', style: 'font-size:12.5px' }, `${num(st.staleRepos)} stale (no update in ${S.stats.staleDays}+ days)`, st.failed ? ` · ${num(st.failed)} repositories unreadable` : '')] : null,
     h('div', { class: 'card-foot' }, h('span', { class: 'muted', style: 'font-size:12.5px' }, st.collectedAt ? 'Updated ' : st.state === 'idle' ? 'Not collected yet' : '', st.collectedAt ? when(st.collectedAt) : null),
