@@ -38,6 +38,7 @@ type Server struct {
 
 	repos  *cache.Cache[[]string]
 	tags   *cache.Cache[[]registry.Tag]
+	counts *cache.Cache[int]
 	mans   *cache.Cache[[]registry.ManifestInfo]
 	health *cache.Cache[map[string]string]
 	stats  *statsStore
@@ -49,6 +50,7 @@ func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
 		audit:  slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 		repos:  cache.New[[]string](cfg.Server.CacheTTL),
 		tags:   cache.New[[]registry.Tag](cfg.Server.CacheTTL),
+		counts: cache.New[int](cfg.Server.CacheTTL),
 		mans:   cache.New[[]registry.ManifestInfo](cfg.Server.CacheTTL),
 		health: cache.New[map[string]string](cfg.Server.CacheTTL),
 	}
@@ -70,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/stats", s.handleStats)
 	api.HandleFunc("POST /api/v1/stats/refresh", s.handleStatsRefresh)
 	api.HandleFunc("GET /api/v1/registries/{reg}/tree", s.handleTree)
+	api.HandleFunc("GET /api/v1/registries/{reg}/tag-counts", s.handleTagCounts)
 	api.HandleFunc("/api/v1/registries/{reg}/repositories/{rest...}", s.handleRepo)
 	api.HandleFunc("/", s.handleStatic)
 
@@ -223,6 +226,7 @@ func (s *Server) tagList(ctx context.Context, id, repo string, fresh bool) ([]re
 
 func (s *Server) invalidate(id, repo string) {
 	s.tags.InvalidatePrefix(cacheKey(id, repo))
+	s.counts.InvalidatePrefix(cacheKey(id, repo))
 	s.mans.InvalidatePrefix(cacheKey(id, repo))
 	s.repos.InvalidatePrefix(cacheKey(id))
 	s.markStatsDirty(id)
@@ -395,4 +399,60 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		status = 503
 	}
 	writeJSON(w, status, map[string]any{"registries": res})
+}
+
+// handleTagCounts returns tag counts for a handful of repositories (the tiles on a
+// folder page). The UI asks in small batches and fills the numbers in as they arrive.
+func (s *Server) handleTagCounts(w http.ResponseWriter, r *http.Request) {
+	g := s.lookup(w, r)
+	if g == nil {
+		return
+	}
+	if !g.p.Info().Capabilities.RepoStats {
+		writeJSON(w, 200, map[string]any{"supported": false, "counts": map[string]int{}})
+		return
+	}
+	repos := r.URL.Query()["repo"]
+	if len(repos) > 50 {
+		writeErr(w, 400, "at most 50 repositories per request")
+		return
+	}
+	for _, repo := range repos {
+		if !validRepo(repo) {
+			writeErr(w, 400, "invalid repository name")
+			return
+		}
+	}
+	id := r.PathValue("reg")
+	var (
+		mu     sync.Mutex
+		counts = map[string]int{}
+		failed int
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, 6)
+	)
+	for _, repo := range repos {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			n, err := s.counts.Get(r.Context(), cacheKey(id, repo), false, func(c context.Context) (int, error) {
+				rs, err := g.p.RepoStats(c, repo)
+				if err != nil {
+					return 0, err
+				}
+				return rs.TagCount, nil
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed++
+			} else {
+				counts[repo] = n
+			}
+		}()
+	}
+	wg.Wait()
+	writeJSON(w, 200, map[string]any{"supported": true, "counts": counts, "failed": failed})
 }

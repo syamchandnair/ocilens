@@ -676,3 +676,19 @@ func TestStatsManualModeDoesNotAutoCollect(t *testing.T) {
 		t.Fatalf("manual refresh: %v", out)
 	}
 }
+
+func TestTagCounts(t *testing.T) {
+	e := setup(t, true, false)
+	u := e.ts.URL + "/api/v1/registries/prod/tag-counts?repo=platform/api&repo=platform/web&repo=nope/missing"
+	code, out := call(t, "GET", u, nil)
+	if code != 200 || out["supported"] != true {
+		t.Fatalf("counts: %d %v", code, out)
+	}
+	c := out["counts"].(map[string]any)
+	if c["platform/api"] != 4.0 || c["platform/web"] != 1.0 || out["failed"] != 1.0 {
+		t.Fatalf("counts: %v", out)
+	}
+	if code, _ := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/tag-counts?repo=..%2Fx", nil); code != 400 {
+		t.Fatalf("invalid repo: %d", code)
+	}
+}

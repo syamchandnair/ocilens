@@ -39,7 +39,7 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
   sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
-  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, enter: true, bulkShown: false, mapReg: '' };
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, tagCounts: {}, enter: true, bulkShown: false, mapReg: '' };
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -85,16 +85,18 @@ async function route() {
   S.path = path; S.sel = new Set(); S.tags = []; S.mans = null; S.manMap = {}; S.view = 'tags'; S.filter = ''; S.drawer = null; S.show = SHOW_STEP; S.loadToken++; S.tagLoader = S.manLoader = null;
   expandTo(path); render();
   const n = findNode(path);
-  if (n && n.isRepo) loadRepo();
+  if (n && n.isRepo) loadRepo(); else loadCounts();
 }
 function expandTo(path) { const p = path.split('/'); for (let i = 1; i < p.length; i++) S.expanded.add(p.slice(0, i).join('/')); }
 function findNode(path) { if (!path) return S.tree; let n = S.tree; for (const p of path.split('/')) { n = n && (n.children || []).find(c => c.name === p); if (!n) return null; } return n; }
 
 async function loadTree(refresh) {
+  if (refresh) S.tagCounts = {};
   S.loading = true; render();
   try { const r = await api(`registries/${encodeURIComponent(S.reg)}/tree${refresh ? '?refresh=1' : ''}`); S.tree = r.tree; }
   catch (e) { S.tree = { children: [], count: 0 }; S.error = e.message; toast('Loading repositories failed: ' + e.message, true); }
   S.loading = false; render();
+  if (refresh) loadCounts();
 }
 // Listings stream in bounded pages (the server caps each page by count and time),
 // so even repositories with a huge number of tags never need one long request.
@@ -209,6 +211,33 @@ function content() {
   return folderView(n);
 }
 
+// Tag counts for the repository tiles on a folder page: fetched in the background in small
+// batches and filled in as they arrive (ACR only; generic OCI cannot report counts cheaply).
+const ckey = (reg, repo) => reg + '\u0000' + repo;
+async function loadCounts() {
+  const r = S.reg && curReg(), n = S.tree && findNode(S.path);
+  if (!r || !r.capabilities.repoStats || !n || n.isRepo) return;
+  const token = S.loadToken, reg = S.reg;
+  const todo = (n.children || []).filter(c => c.isRepo && !(ckey(reg, c.path) in S.tagCounts)).map(c => c.path);
+  for (let i = 0; i < todo.length; i += 25) {
+    if (S.loadToken !== token) return;
+    const batch = todo.slice(i, i + 25);
+    try {
+      const res = await api(`registries/${encodeURIComponent(reg)}/tag-counts?` + batch.map(x => 'repo=' + encodeURIComponent(x)).join('&'));
+      if (S.loadToken !== token) return;
+      for (const x of batch) S.tagCounts[ckey(reg, x)] = x in res.counts ? res.counts[x] : null;  // null: unreadable
+    } catch { for (const x of batch) S.tagCounts[ckey(reg, x)] = null; }
+    scheduleRender();
+  }
+}
+function tileCount(c) {
+  const r = curReg(), nested = (c.children || []).length;
+  if (!c.isRepo) return `${c.count.toLocaleString()} repositor${c.count === 1 ? 'y' : 'ies'}`;
+  const v = S.tagCounts[ckey(S.reg, c.path)], suffix = nested ? ` · ${c.count - 1} nested` : '';
+  if (!r.capabilities.repoStats) return 'repository' + suffix;
+  if (v === undefined) return [h('span', { class: 'skel', style: 'display:inline-block;width:64px;height:12px;vertical-align:-1px' }), suffix];
+  return v === null ? 'repository' + suffix : `${v.toLocaleString()} tag${v === 1 ? '' : 's'}` + suffix;
+}
 function skeleton() {
   return h('div', {}, h('div', { class: 'skel', style: 'height:14px;width:180px;margin-bottom:16px' }), h('div', { class: 'skel', style: 'height:38px;width:min(420px,70%);margin-bottom:28px' }),
     [0, 1, 2, 3, 4, 5].map(i => h('div', { class: 'skel', style: `height:44px;margin:10px 0;opacity:${1 - i * .13}` })));
@@ -219,7 +248,7 @@ function folderView(n) {
     h('div', { class: 'sub' }, `${n.count.toLocaleString()} repositor${n.count === 1 ? 'y' : 'ies'}`, h('button', { class: 'btn ghost', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
     kids.length ? h('div', { class: 'tiles' }, kids.map(c => h('button', { class: 'tile', onclick: () => { if ((c.children || []).length) S.expanded.add(c.path); go(S.reg, c.path); } },
       icon(c.isRepo ? 'box' : 'folder'), h('div', { class: 'n' }, c.name),
-      h('div', { class: 'c' }, c.isRepo ? ((c.children || []).length ? `repository · ${c.count - 1} nested` : 'repository') : `${c.count.toLocaleString()} repositor${c.count === 1 ? 'y' : 'ies'}`)))) : h('div', { class: 'empty' }, 'Empty.'));
+      h('div', { class: 'c' }, tileCount(c))))) : h('div', { class: 'empty' }, 'Empty.'));
 }
 
 // ----- repository view -----
