@@ -169,8 +169,9 @@ These are design decisions, not vulnerabilities. Plan your deployment around the
 - **Shared registry identity.** OCILens calls registries with its own credentials, so the registry's own logs show
   OCILens, not the end user. The OCILens audit log is the record of who did what.
 - **Multi-architecture images:** the per-platform manifests of an image index appear as *untagged* manifests on ACR and
-  GHCR. OCILens refuses to delete an untagged manifest that an index in the repository references; if the index
-  manifests cannot be read, the delete fails rather than proceeding.
+  GHCR. OCILens refuses to delete a manifest that an index in the repository references; if the index manifests
+  cannot be read, or the scan has not completed yet, the delete is refused rather than proceeding. Tagged manifests
+  may be checked against the last complete scan (at most 30 minutes old) while a fresh one is still running.
 - **Image configuration is shown as stored.** Environment variables and labels baked into images are visible to every
   OCILens user who can see the repository.
 - **In-memory state only.** Caches and dashboard statistics are lost on restart; there is nothing to back up and

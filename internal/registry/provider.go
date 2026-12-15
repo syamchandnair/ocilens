@@ -68,6 +68,8 @@ type Tag struct {
 	Architecture string `json:"architecture,omitempty"` // "" for multi-arch
 	OS           string `json:"os,omitempty"`
 	MultiArch    bool   `json:"multiArch,omitempty"`
+	// Manifest media type, when the listing learnt it (generic OCI HEADs).
+	MediaType string `json:"mediaType,omitempty"`
 }
 
 // ManifestInfo is one manifest (tagged or not) in a repository.

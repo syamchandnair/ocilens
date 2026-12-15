@@ -938,3 +938,68 @@ func TestIndexProtectionOnGenericOCI(t *testing.T) {
 		t.Fatalf("statuses %s: %v", got, out)
 	}
 }
+
+func TestUncheckedManifestIsNotDeleted(t *testing.T) {
+	defer server.SetTagIndexBudget(50 * time.Millisecond)()
+	e := setup(t, true, false)
+	withIndex(e, false)
+	e.f.mu.Lock()
+	e.f.manDelay = 600 * time.Millisecond // the first scan is slow
+	e.f.mu.Unlock()
+	u := e.ts.URL + "/api/v1/registries/prod/repositories/tools/cli/bulk-delete"
+	del := func() map[string]any {
+		_, out := call(t, "POST", u, map[string]any{"items": []map[string]string{{"tag": "1.0", "mode": "manifest"}}})
+		return out["results"].([]any)[0].(map[string]any)
+	}
+	if r := del(); r["status"] != "skipped" || !strings.Contains(r["error"].(string), "still running") {
+		t.Fatalf("a manifest must not be deleted before the index check: %v", r)
+	}
+	time.Sleep(800 * time.Millisecond) // the scan finishes in the background
+	if r := del(); r["status"] != "ok" {
+		t.Fatalf("after the scan the delete proceeds: %v", r)
+	}
+}
+
+func TestRescanSeesNewIndexAndReusesKnownOnes(t *testing.T) {
+	e := setup(t, true, false)
+	withIndex(e, false)
+	u := e.ts.URL + "/api/v1/registries/prod/repositories/tools/cli/bulk-delete"
+	if _, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('6')}}}); statuses(t, out) != "planned" {
+		t.Fatalf("not referenced yet: %v", out)
+	}
+	e.f.mu.Lock() // a new multi-arch image is pushed that references it
+	e.f.repos["tools/cli"] = append(e.f.repos["tools/cli"], &fakeTag{"multi2", dg('5'), time.Now(), false})
+	e.f.index[dg('5')] = []string{dg('6')}
+	e.f.mu.Unlock()
+	time.Sleep(1100 * time.Millisecond) // past cacheTTL
+	if _, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('6')}}}); statuses(t, out) != "skipped" {
+		t.Fatalf("child of the new index must be protected: %v", out)
+	}
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	if e.f.indexGets != 2 {
+		t.Fatalf("index manifests read %d times, want 2 (the known one is reused)", e.f.indexGets)
+	}
+}
+
+func TestDeletingIndexDuringRescan(t *testing.T) {
+	defer server.SetTagIndexBudget(50 * time.Millisecond)()
+	e := setup(t, true, false)
+	withIndex(e, false)
+	u := e.ts.URL + "/api/v1/registries/prod/repositories/tools/cli/bulk-delete"
+	call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('6')}}}) // complete scan
+	time.Sleep(1100 * time.Millisecond)
+	e.f.mu.Lock()
+	e.f.manDelay = 500 * time.Millisecond // the rescan is in flight during the delete
+	e.f.mu.Unlock()
+	if _, out := call(t, "POST", u, map[string]any{"items": []map[string]string{{"tag": "multi", "mode": "manifest"}}}); statuses(t, out) != "ok" {
+		t.Fatalf("delete index: %v", out)
+	}
+	time.Sleep(700 * time.Millisecond) // the stale rescan finishes
+	e.f.mu.Lock()
+	e.f.manDelay = 0
+	e.f.mu.Unlock()
+	if _, out := call(t, "POST", u, map[string]any{"dryRun": true, "items": []map[string]string{{"digest": dg('8')}}}); statuses(t, out) != "planned" {
+		t.Fatalf("after its index is gone the manifest may be deleted: %v", out)
+	}
+}
