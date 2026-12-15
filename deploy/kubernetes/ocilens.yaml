@@ -24,7 +24,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: ocilens
-          image: ghcr.io/your-org/ocilens:v1.0.0
+          image: ghcr.io/syamchandnair/ocilens:0.2.0
           args: ["--config=/etc/ocilens/config.yaml"]
           ports: [{containerPort: 8080, name: http}]
           envFrom: [{secretRef: {name: ocilens-secrets}}]

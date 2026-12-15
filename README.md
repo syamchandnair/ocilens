@@ -12,30 +12,161 @@ A lightweight, self-hosted, multi-registry **file-explorer UI for container regi
 * **Cleanup that is hard in the portal**: multi-select + bulk delete, *Smart select* (older than N days,
   keep newest N, name regex, untagged only), cross-registry repository search.
 
-## Run
+## Installation
+
+| Method | Best for |
+|---|---|
+| [Docker](#docker) | Trying it out, a single host |
+| [Docker Compose](#docker-compose) | A single host with hardened defaults |
+| [Helm](#helm-kubernetes) | Kubernetes (recommended) |
+| [Plain Kubernetes manifests](#plain-kubernetes-manifests) | Kubernetes without Helm |
+| [From source](#from-source) | Development, other platforms |
+
+Released versions are listed under the repository's tags (`vX.Y.Z`). Images are tagged `X.Y.Z` (no `v`), `X.Y` and
+`latest` (stable releases only); pin a full version in production. Images are multi-arch (`linux/amd64`,
+`linux/arm64`) and run as the non-root user `65532` on distroless.
+
+### Configuration (all methods)
+
+1. Copy `config.example.yaml` to `config.yaml`. Every option is commented there; keep only the registries you need.
+2. Put secrets in environment variables and reference them as `${VAR}` in the config. **A referenced variable that
+   is not set fails startup**, so remove examples you do not use.
+3. The config is read from `/etc/ocilens/config.yaml` by default; override with `--config` or `OCILENS_CONFIG`, and
+   the port with `--port`.
+
+A minimal config to start with:
+
+```yaml
+server: {port: 8080}
+auth:
+  mode: basic
+  basic: {username: admin, password: "${OCILENS_ADMIN_PASSWORD}"}
+registries:
+  - id: prod
+    name: Production ACR
+    type: acr
+    url: myregistry.azurecr.io
+    authType: default_azure_credential
+    allowDelete: false
+```
+
+Registry credentials by method: see [Registry types](#registry-types) and [Azure permissions](#azure-permissions).
+For ACR, `default_azure_credential` picks up, in order: service principal environment variables
+(`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`), Workload Identity on AKS, a managed identity on Azure
+hosts, and `az login` when run from source on a workstation.
+
+### Docker
+
+```bash
+docker run -d --name ocilens -p 8080:8080 \
+  -v "$PWD/config.yaml:/etc/ocilens/config.yaml:ro" \
+  -e OCILENS_ADMIN_PASSWORD=change-me \
+  -e AZURE_TENANT_ID -e AZURE_CLIENT_ID -e AZURE_CLIENT_SECRET \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  ghcr.io/syamchandnair/ocilens:X.Y.Z
+```
+
+Open http://localhost:8080. Outside Azure, a container has no `az login` session, so ACR needs a service principal
+(the `AZURE_*` variables above) or a registry token (`authType: basic`). To build the image yourself instead:
+`docker build --build-arg VERSION=dev -t ocilens .`
+
+### Docker Compose
+
+`deploy/docker-compose.yml` runs the released image with a read-only root filesystem, no capabilities and
+`no-new-privileges`, and mounts `config.yaml` from the repository root:
+
+```bash
+cp config.example.yaml config.yaml      # then edit it
+export OCILENS_ADMIN_PASSWORD=change-me # required by the compose file
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+Edit the `image:` tag in the compose file to pin a version, and add any other `${VAR}` your config references under
+`environment:` (or in a `.env` file next to the compose file).
+
+### Helm (Kubernetes)
+
+The chart is published as an OCI artifact; its version equals the app version.
+
+```bash
+kubectl create namespace platform-tools
+kubectl -n platform-tools create secret generic ocilens-secrets \
+  --from-literal=OCILENS_ADMIN_PASSWORD=change-me
+
+helm install ocilens oci://ghcr.io/syamchandnair/charts/ocilens --version X.Y.Z \
+  -n platform-tools -f my-values.yaml
+```
+
+A `my-values.yaml` for ACR with Workload Identity behind an Ingress:
+
+```yaml
+config:
+  auth:
+    mode: basic
+    basic: {username: admin, password: "${OCILENS_ADMIN_PASSWORD}"}
+  registries:
+    - {id: prod, name: Production ACR, type: acr, url: myregistry.azurecr.io, authType: workload_identity}
+envFrom:
+  - secretRef: {name: ocilens-secrets}
+azureWorkloadIdentity:
+  enabled: true
+  clientId: <managed-identity-client-id>
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [{host: ocilens.example.com, paths: [{path: /, pathType: Prefix}]}]
+  tls: [{hosts: [ocilens.example.com], secretName: ocilens-tls}]
+```
+
+The chart renders `config:` into a ConfigMap (or set `existingConfigMap` to one with a `config.yaml` key), and rolls
+the pods when it changes. See `deploy/helm/ocilens/values.yaml` for every value. Keep `replicaCount: 1` unless you
+need more: each replica collects dashboard statistics on its own. For Workload Identity, federate the managed
+identity with the chart's service account (`system:serviceaccount:<namespace>:ocilens` for a release named
+`ocilens`, otherwise `<release>-ocilens`, unless you set `serviceAccount.name`) and grant it the roles under [Azure permissions](#azure-permissions).
+
+Upgrade with `helm upgrade ocilens oci://ghcr.io/syamchandnair/charts/ocilens --version <new> -n platform-tools -f my-values.yaml`.
+
+### Plain Kubernetes manifests
+
+`deploy/kubernetes/ocilens.yaml` contains a ServiceAccount (Workload Identity), Deployment, Service and Ingress for
+namespace `platform-tools`. Edit the image tag, `<client-id>` and the Ingress host, then:
+
+```bash
+kubectl create namespace platform-tools
+kubectl -n platform-tools create configmap ocilens-config --from-file=config.yaml
+kubectl -n platform-tools create secret generic ocilens-secrets \
+  --from-literal=OCILENS_ADMIN_PASSWORD=change-me
+kubectl apply -f deploy/kubernetes/ocilens.yaml
+```
+
+After changing the ConfigMap, restart the pods: `kubectl -n platform-tools rollout restart deploy/ocilens`.
+
+### From source
+
+Requires Go 1.26+ (the module pins toolchain go1.27.5, which `go` downloads automatically if needed).
 
 ```bash
 go build -o ocilens ./cmd/ocilens
-OCILENS_ADMIN_PASSWORD=change-me ./ocilens --config config.example.yaml   # http://localhost:8080
-docker build -t ocilens . ; go test -race ./...
+OCILENS_ADMIN_PASSWORD=change-me ./ocilens --config config.yaml   # http://localhost:8080
+./ocilens --version
+go test -race ./...
 ```
-See `config.example.yaml` (every option commented), `deploy/docker-compose.yml`, `deploy/kubernetes/`.
 
-### Released image and Helm chart (GitHub Container Registry)
+`go install …@latest` does not work (the module path is `ocilens`, not a URL): build from a clone.
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: tests, then a multi-arch image (`linux/amd64`,
-`linux/arm64`) and the Helm chart, both on GHCR. New packages start **private**; make them public in each package's
-settings for anonymous pulls.
+### Check that it works
 
-```bash
-docker run -p 8080:8080 -v $PWD/config.yaml:/etc/ocilens/config.yaml:ro ghcr.io/syamchandnair/ocilens:X.Y.Z
+* `GET /healthz` returns `ok` while the process is up (liveness).
+* `GET /readyz` reports each registry as `ok` or `unreachable` (readiness). It returns 503 only when **every**
+  registry is unreachable, so one flaky registry does not take the pod out of rotation. Error details are in the
+  logs, not the response.
+* Startup logs list each registry; a config error (for example an unset `${VAR}`) stops the process with the reason.
 
-helm install ocilens oci://ghcr.io/syamchandnair/charts/ocilens --version X.Y.Z \
-  -n platform-tools --create-namespace -f my-values.yaml
-```
-The chart (`deploy/helm/ocilens`) renders `config:` from values into a ConfigMap (or use `existingConfigMap`),
-takes secrets through `envFrom` for `${VAR}` references, and has `azureWorkloadIdentity.enabled/clientId` for ACR
-with Workload Identity. `ci.yml` runs vet, race tests and `helm lint` on every push and pull request.
+### Release process (maintainers)
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: tests, then the multi-arch image and the Helm chart,
+both on GHCR. New packages start **private**; make them public in each package's settings for anonymous pulls.
+`ci.yml` runs vet, race tests, govulncheck and `helm lint` on every push and pull request.
 
 ## Registry types
 
