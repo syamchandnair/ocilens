@@ -345,9 +345,17 @@ function modal(title, body, foot) {
 const BATCH = 200;
 async function bulk(reg, repo, items, mode, dryRun, confirm, onProgress) {
   const results = [], summary = {};
+  // A tag whose manifest an earlier batch deleted (shared with another selected
+  // tag) comes back as "no longer exists": it is gone as asked, so count it ok.
+  const gone = new Set(), digestOf = Object.fromEntries(S.tags.map(t => [t.name, t.digest]));
   for (let i = 0; i < items.length; i += BATCH) {
     const res = await api(`registries/${encodeURIComponent(reg)}/repositories/${segs(repo)}/bulk-delete`, { method: 'POST', body: { dryRun, confirm, items: items.slice(i, i + BATCH).map(x => ({ ...x, mode })) } });
-    results.push(...res.results); for (const [k, v] of Object.entries(res.summary || {})) summary[k] = (summary[k] || 0) + v;
+    const sum = res.summary || {};
+    if (!dryRun && mode === 'manifest') for (const x of res.results) {
+      if (x.status === 'ok' && x.digest) gone.add(x.digest);
+      else if (x.status === 'skipped' && x.tag && gone.has(digestOf[x.tag])) { x.status = 'ok'; delete x.error; sum.skipped--; sum.ok = (sum.ok || 0) + 1; if (!sum.skipped) delete sum.skipped; }
+    }
+    results.push(...res.results); for (const [k, v] of Object.entries(sum)) summary[k] = (summary[k] || 0) + v;
     if (onProgress) onProgress(Math.min(i + BATCH, items.length), items.length);
   }
   return { results, summary };

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -77,6 +78,7 @@ type sloppyRegistry struct {
 	mu       sync.Mutex
 	tags     []string
 	listings int
+	honorN   bool // honour n (but still ignore last)
 }
 
 func (f *sloppyRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +87,11 @@ func (f *sloppyRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/tags/list"):
 		f.listings++
-		json.NewEncoder(w).Encode(map[string]any{"tags": f.tags})
+		tags := f.tags
+		if n, _ := strconv.Atoi(r.URL.Query().Get("n")); f.honorN && n > 0 && n < len(tags) {
+			tags = tags[:n]
+		}
+		json.NewEncoder(w).Encode(map[string]any{"tags": tags})
 	case strings.Contains(r.URL.Path, "/manifests/") && r.Method == http.MethodHead:
 		ref := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		w.Header().Set("Docker-Content-Digest", "sha256:"+ref) // every tag its own manifest
@@ -153,5 +159,36 @@ func TestGHCRDeleteFindsVersionBeyondPageBudget(t *testing.T) {
 	}
 	if fmt.Sprint(f.deleted) != "[api/1]" {
 		t.Fatalf("deleted %v", f.deleted)
+	}
+}
+
+func TestOCIPagingFailsWhenRegistryIgnoresOnlyLast(t *testing.T) {
+	o, f := newSloppy(t, 25)
+	f.honorN = true
+	pg, err := o.TagsPage(context.Background(), "a", "", 10)
+	if err != nil || pg.Next != "t009" {
+		t.Fatalf("first page: %+v %v", pg, err)
+	}
+	if _, err := o.TagsPage(context.Background(), "a", pg.Next, 10); err == nil {
+		t.Fatal("a registry that cannot page past the first page must be reported, not treated as complete")
+	}
+}
+
+func TestOCIPagingIgnoringBothEndsCleanlyOnExactMultiple(t *testing.T) {
+	o, _ := newSloppy(t, 20)
+	var n int
+	cursor := ""
+	for i := 0; i < 10; i++ {
+		pg, err := o.TagsPage(context.Background(), "a", cursor, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += len(pg.Tags)
+		if cursor = pg.Next; cursor == "" {
+			break
+		}
+	}
+	if n != 20 {
+		t.Fatalf("got %d tags, want 20", n)
 	}
 }

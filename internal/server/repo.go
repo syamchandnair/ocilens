@@ -313,51 +313,79 @@ func isIndex(mediaType string) bool {
 }
 
 // indexChild reports whether digest is a platform manifest referenced by an
-// image index in the repository. Only untagged manifests are checked, and the
-// index manifests are read once per request.
+// image index in the repository (see Server.indexChildren).
 func (rs *resolver) indexChild(digest string) (bool, error) {
-	rs.idxOnce.Do(func() {
-		rs.children = map[string]bool{}
-		if !rs.g.p.Info().Capabilities.ManifestListing {
-			return // untagged manifests are not listable, so none can be selected
+	rs.idxOnce.Do(func() { rs.children, rs.idxErr = rs.s.indexChildren(rs.ctx, rs.id, rs.repo, rs.g) })
+	return rs.children[digest], rs.idxErr
+}
+
+// mediaTyper is implemented by providers that can tell a manifest's media type
+// without downloading it (a HEAD request).
+type mediaTyper interface {
+	MediaType(ctx context.Context, repo, ref string) (string, error)
+}
+
+// indexChildren returns the digests referenced by any image index in repo.
+// The set is cached for cacheTTL so batched bulk requests share one scan. It
+// is deliberately not dropped on deletes: deleting can only shrink the true
+// set, so a cached set errs on the side of skipping.
+func (s *Server) indexChildren(ctx context.Context, id, repo string, g *reg) (map[string]bool, error) {
+	return s.kids.Get(ctx, cacheKey(id, repo), false, func(c context.Context) (map[string]bool, error) {
+		children := map[string]bool{}
+		if !g.p.Info().Capabilities.ManifestListing {
+			return children, nil // untagged manifests are not listable, so none can be selected
 		}
-		ms, err := rs.g.p.Manifests(rs.ctx, rs.repo)
+		ms, err := g.p.Manifests(c, repo)
 		if err != nil {
-			rs.idxErr = err
-			return
+			return nil, err
 		}
+		mt, _ := g.p.(mediaTyper)
 		var (
-			mu  sync.Mutex
-			wg  sync.WaitGroup
-			sem = make(chan struct{}, 8)
+			mu    sync.Mutex
+			wg    sync.WaitGroup
+			first error
+			sem   = make(chan struct{}, 8)
 		)
 		for _, m := range ms {
-			// Listings without a media type (GHCR) leave it unknown: read tagged ones.
-			if !isIndex(m.MediaType) && (m.MediaType != "" || len(m.Tags) == 0) {
+			// Listings without a media type (GHCR) leave it unknown: ask with a
+			// HEAD for tagged manifests (indexes are pushed under a tag).
+			if m.MediaType == "" && (mt == nil || len(m.Tags) == 0) || m.MediaType != "" && !isIndex(m.MediaType) {
 				continue
 			}
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(d string) {
+			go func(m registry.ManifestInfo) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				md, err := rs.g.p.Manifest(rs.ctx, rs.repo, d)
+				var kids []string
+				typ, err := m.MediaType, error(nil)
+				if typ == "" {
+					typ, err = mt.MediaType(c, repo, m.Digest)
+				}
+				if err == nil && isIndex(typ) {
+					var md *registry.ManifestDetail
+					if md, err = g.p.Manifest(c, repo, m.Digest); err == nil {
+						for _, x := range md.Manifests {
+							kids = append(kids, x.Digest)
+						}
+					}
+				}
 				mu.Lock()
 				defer mu.Unlock()
-				if err != nil {
-					if rs.idxErr == nil {
-						rs.idxErr = err
-					}
-					return
+				if err != nil && first == nil {
+					first = err
 				}
-				for _, c := range md.Manifests {
-					rs.children[c.Digest] = true
+				for _, k := range kids {
+					children[k] = true
 				}
-			}(m.Digest)
+			}(m)
 		}
 		wg.Wait()
+		if first != nil {
+			return nil, first
+		}
+		return children, nil
 	})
-	return rs.children[digest], rs.idxErr
 }
 
 // tag returns the current state of a tag; found=false if it no longer exists.
@@ -466,16 +494,15 @@ func (s *Server) runDeletes(r *http.Request, id string, g *reg, repo string, ite
 					res.Status, res.Error = "skipped", "manifest is locked"
 					return
 				}
-				if len(tags) == 0 {
-					parent, err := rs.indexChild(digest)
-					if err != nil {
-						res.Status, res.Error = "failed", "could not check image indexes: "+err.Error()
-						return
-					}
-					if parent {
-						res.Status, res.Error = "skipped", "platform manifest of a multi-arch image index (deleting it would break that image)"
-						return
-					}
+				// Tagged or not, a manifest an index points at must stay.
+				parent, err := rs.indexChild(digest)
+				if err != nil {
+					res.Status, res.Error = "failed", "could not check image indexes: "+err.Error()
+					return
+				}
+				if parent {
+					res.Status, res.Error = "skipped", "platform manifest of a multi-arch image index (deleting it would break that image)"
+					return
 				}
 				for _, n := range tags {
 					if !selected[n] {

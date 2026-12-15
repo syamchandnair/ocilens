@@ -41,6 +41,8 @@ type fakeACR struct {
 	listCalls int                 // number of full-list _tags GETs
 	index     map[string][]string // image index digest -> platform manifest digests
 	untagged  map[string][]string // repo -> untagged manifest digests
+	noMedia   bool                // manifest listing omits mediaType (like GHCR)
+	indexGets int                 // GETs of image index manifests
 }
 
 func jwt(exp time.Time) string {
@@ -200,13 +202,28 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.index[t.digest] != nil {
 				mt = "application/vnd.oci.image.index.v1+json"
 			}
+			if f.noMedia {
+				mt = ""
+			}
 			out = append(out, map[string]any{"digest": t.digest, "imageSize": 1000, "architecture": "amd64", "os": "linux", "tags": tags,
 				"mediaType": mt, "createdTime": t.created})
 		}
 		for _, d := range f.untagged[repo] {
-			out = append(out, map[string]any{"digest": d, "tags": []string{}, "mediaType": "application/vnd.oci.image.manifest.v1+json"})
+			mt := "application/vnd.oci.image.manifest.v1+json"
+			if f.noMedia {
+				mt = ""
+			}
+			out = append(out, map[string]any{"digest": d, "tags": []string{}, "mediaType": mt})
 		}
 		js(map[string]any{"manifests": out})
+	case r.Method == http.MethodHead && strings.HasPrefix(path, "/v2/") && strings.Contains(path, "/manifests/"):
+		dg := path[strings.LastIndex(path, "/")+1:]
+		w.Header().Set("Docker-Content-Digest", dg)
+		if f.index[dg] != nil {
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+		} else {
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		}
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v2/") && strings.Contains(path, "/manifests/"):
 		dg := path[strings.LastIndex(path, "/")+1:]
 		children, ok := f.index[dg]
@@ -214,6 +231,7 @@ func (f *fakeACR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
+		f.indexGets++
 		var ms []map[string]any
 		for _, c := range children {
 			ms = append(ms, map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": c, "size": 500})
@@ -788,5 +806,61 @@ func TestRouteWithActionLikeSegments(t *testing.T) {
 	}
 	if code, out := call(t, "GET", e.ts.URL+"/api/v1/registries/prod/repositories/tools/inspect/web/tags", nil); code != 200 || len(out["tags"].([]any)) != 1 {
 		t.Fatalf("list tags: %d %v", code, out)
+	}
+}
+
+// withIndex adds tools/cli:multi = index of dg('7') (tagged 1.0-amd64) and
+// dg('8') (untagged), plus an orphan untagged manifest dg('6').
+func withIndex(e env, noMedia bool) {
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	now := time.Now()
+	e.f.repos["tools/cli"] = append(e.f.repos["tools/cli"], &fakeTag{"multi", dg('9'), now, false}, &fakeTag{"1.0-amd64", dg('7'), now, false})
+	e.f.index = map[string][]string{dg('9'): {dg('7'), dg('8')}}
+	e.f.untagged = map[string][]string{"tools/cli": {dg('8'), dg('6')}}
+	e.f.noMedia = noMedia
+}
+
+func statuses(t *testing.T, out map[string]any) string {
+	t.Helper()
+	var st []string
+	for _, x := range out["results"].([]any) {
+		st = append(st, x.(map[string]any)["status"].(string))
+	}
+	return strings.Join(st, ",")
+}
+
+func TestTaggedIndexChildIsSkipped(t *testing.T) {
+	e := setup(t, true, false)
+	withIndex(e, false)
+	_, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/tools/cli/bulk-delete",
+		map[string]any{"items": []map[string]string{{"tag": "1.0-amd64", "mode": "manifest"}}})
+	if got := statuses(t, out); got != "skipped" {
+		t.Fatalf("tagged platform manifest of an index must be skipped: %v", out)
+	}
+}
+
+func TestIndexScanSharedAcrossBatches(t *testing.T) {
+	e := setup(t, true, false)
+	withIndex(e, false)
+	for _, d := range []string{dg('8'), dg('6')} { // two requests, as two UI batches
+		call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/tools/cli/bulk-delete",
+			map[string]any{"dryRun": true, "items": []map[string]string{{"digest": d}}})
+	}
+	if e.f.indexGets != 1 {
+		t.Fatalf("index manifest read %d times, want 1", e.f.indexGets)
+	}
+}
+
+func TestIndexCheckWithoutListingMediaType(t *testing.T) {
+	e := setup(t, true, false)
+	withIndex(e, true) // GHCR-like listing: media types come from HEAD
+	_, out := call(t, "POST", e.ts.URL+"/api/v1/registries/prod/repositories/tools/cli/bulk-delete",
+		map[string]any{"items": []map[string]string{{"digest": dg('8')}, {"digest": dg('6')}}})
+	if got := statuses(t, out); got != "skipped,ok" {
+		t.Fatalf("statuses %s: %v", got, out)
+	}
+	if e.f.indexGets != 1 {
+		t.Fatalf("only the index should be downloaded, got %d GETs", e.f.indexGets)
 	}
 }
