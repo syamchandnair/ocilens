@@ -115,7 +115,9 @@ registries. The points below are enforced **on the server**, not just in the UI.
 - CSRF: state-changing requests must be JSON (which a cross-site form cannot send without a CORS preflight that
   OCILens never answers), and requests with a foreign `Origin` are rejected.
 - Repository names, tags and digests are validated against the OCI grammar before use. Pagination cursors returned to
-  the browser are checked before they are sent upstream, so a client cannot steer OCILens to other paths or hosts.
+  the browser are rebuilt from an allow-list of validated parameters before they are sent upstream, and every
+  upstream URL is checked to still point at the configured registry, so a client cannot steer OCILens to other
+  paths or hosts.
   `X-Forwarded-Prefix` is validated before it is used as the page base path.
 - Request bodies are limited to 4 MiB, bulk requests to 2,000 items, and upstream calls have timeouts.
 
@@ -126,7 +128,10 @@ registries. The points below are enforced **on the server**, not just in the UI.
 - The container image is built on `gcr.io/distroless/static` and runs as non-root user `65532`. The Helm chart and the
   Kubernetes example use a read-only root filesystem, drop all capabilities, disallow privilege escalation and use the
   `RuntimeDefault` seccomp profile.
-- Images and charts are built and published by GitHub Actions from tagged commits in this repository.
+- Images and charts are built and published by GitHub Actions from tagged commits in this repository, with the latest
+  Go patch release.
+- CI runs `govulncheck` on every push, CodeQL scans the code, and Dependabot proposes weekly updates for Go modules,
+  GitHub Actions and the base images.
 
 ## Hardening checklist for operators
 

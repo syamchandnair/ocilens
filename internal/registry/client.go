@@ -140,7 +140,11 @@ func (c *Client) send(ctx context.Context, method, p string, hdr http.Header, bo
 	if body != nil {
 		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.base.String(), "/")+p, r)
+	u, err := c.resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +156,20 @@ func (c *Client) send(ctx context.Context, method, p string, hdr http.Header, bo
 	}
 	req.Header.Set("User-Agent", "ocilens/1.0")
 	return c.hc.Do(req)
+}
+
+// resolve joins an API path onto the registry base URL. p is built from
+// validated names and cursors, but as a last line of defence the result must
+// still point at the configured registry (same scheme and host).
+func (c *Client) resolve(p string) (string, error) {
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "", &APIError{Status: 400, Message: "invalid upstream path"}
+	}
+	u, err := url.Parse(strings.TrimRight(c.base.String(), "/") + p)
+	if err != nil || u.Scheme != c.base.Scheme || u.Host != c.base.Host || u.User != nil {
+		return "", &APIError{Status: 400, Message: "invalid upstream path"}
+	}
+	return u.String(), nil
 }
 
 // Do performs a request, transparently answering 401 challenges once.
@@ -310,16 +328,55 @@ func pageLoop[R any](ctx context.Context, c *Client, start string, limit int, ha
 	return "", nil
 }
 
-// resumePath validates a client-supplied cursor before it is used as an
-// upstream request path: it must stay inside the expected endpoint.
+// cursorLast matches the "last" marker of an ACR page: a tag name or digest.
+var cursorLast = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,140}$`)
+
+// resumePath turns a client-supplied cursor (the next-page link handed out
+// earlier) back into an upstream path. The cursor is never used as-is: it
+// must address the expected endpoint, and its query is rebuilt from an
+// allow-list of validated parameters.
 func resumePath(cursor, prefix, first string) (string, error) {
 	if cursor == "" {
 		return first, nil
 	}
-	if !strings.HasPrefix(cursor, prefix) || strings.ContainsAny(cursor, " \t\r\n\\#") || len(cursor) > 2048 {
-		return "", &APIError{Status: 400, Message: "invalid cursor"}
+	bad := &APIError{Status: 400, Message: "invalid cursor"}
+	rest, ok := strings.CutPrefix(cursor, prefix)
+	if !ok || len(cursor) > 2048 {
+		return "", bad
 	}
-	return cursor, nil
+	in, err := url.ParseQuery(rest)
+	if err != nil {
+		return "", bad
+	}
+	out := url.Values{}
+	for k, vs := range in {
+		if len(vs) != 1 {
+			return "", bad
+		}
+		switch v := vs[0]; k {
+		case "n":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 1000 {
+				return "", bad
+			}
+			out.Set("n", strconv.Itoa(n))
+		case "orderby":
+			switch v {
+			case "timedesc", "timeasc":
+				out.Set("orderby", v)
+			default:
+				return "", bad
+			}
+		case "last":
+			if !cursorLast.MatchString(v) {
+				return "", bad
+			}
+			out.Set("last", v)
+		default:
+			return "", bad
+		}
+	}
+	return prefix + out.Encode(), nil
 }
 
 func clampLimit(limit, def, max int) int {
