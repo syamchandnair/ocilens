@@ -3,6 +3,8 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
@@ -28,17 +30,23 @@ func Middleware(cfg config.Auth, public func(*http.Request) bool, next http.Hand
 	}
 	switch cfg.Mode {
 	case "basic":
-		wantU := sha256.Sum256([]byte(cfg.Basic.Username))
-		wantP := sha256.Sum256([]byte(cfg.Basic.Password))
+		// Credentials are compared as keyed MACs under a per-process random
+		// key: equal-length values for a constant-time compare, and nothing
+		// precomputable. This is comparison, not password storage.
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			panic("auth: no randomness: " + err.Error())
+		}
+		mac := func(s string) []byte { m := hmac.New(sha256.New, key); m.Write([]byte(s)); return m.Sum(nil) }
+		wantU, wantP := mac(cfg.Basic.Username), mac(cfg.Basic.Password)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if public(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
 			u, p, ok := r.BasicAuth()
-			gotU, gotP := sha256.Sum256([]byte(u)), sha256.Sum256([]byte(p))
-			okU := subtle.ConstantTimeCompare(gotU[:], wantU[:])
-			okP := subtle.ConstantTimeCompare(gotP[:], wantP[:])
+			okU := subtle.ConstantTimeCompare(mac(u), wantU)
+			okP := subtle.ConstantTimeCompare(mac(p), wantP)
 			if !ok || okU&okP != 1 {
 				w.Header().Set("WWW-Authenticate", `Basic realm="OCILens", charset="UTF-8"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)

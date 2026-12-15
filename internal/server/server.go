@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"html"
 	"log/slog"
 	"net/http"
 	"os"
@@ -135,7 +136,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		if fp := r.Header.Get("X-Forwarded-Prefix"); fp != "" && safePrefix.MatchString(fp) && !strings.Contains(fp, "//") {
 			prefix = strings.TrimRight(fp, "/")
 		}
-		b = []byte(strings.Replace(string(b), "<!--BASE-->", `<base href="`+prefix+`/">`, 1))
+		b = []byte(strings.Replace(string(b), "<!--BASE-->", `<base href="`+html.EscapeString(prefix)+`/">`, 1))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 	}
@@ -374,9 +375,12 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 				defer wg.Done()
 				c, cancel := context.WithTimeout(ctx, 8*time.Second)
 				defer cancel()
+				// Unauthenticated endpoint: report only up/down. Upstream
+				// error text (tenant ids, registry messages) goes to the log.
 				st := "ok"
 				if err := s.regs[id].p.Ping(c); err != nil {
-					st = err.Error()
+					st = "unreachable"
+					slog.Warn("registry unreachable", "registry_id", id, "error", err.Error())
 				}
 				mu.Lock()
 				out[id] = st

@@ -1,6 +1,6 @@
 # The UI is plain embedded JS/CSS (internal/server/web): no Node stage needed.
 # Cross-compiles on the build host for every target platform (no emulation needed for multi-arch builds).
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

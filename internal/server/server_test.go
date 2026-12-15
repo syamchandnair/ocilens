@@ -692,3 +692,26 @@ func TestTagCounts(t *testing.T) {
 		t.Fatalf("invalid repo: %d", code)
 	}
 }
+
+func TestReadyzHidesUpstreamErrors(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "tenant 0000-secret-detail is not allowed", http.StatusForbidden)
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "basic"},
+		Registries: []config.Registry{{ID: "r"}}}
+	cfg.Auth.Basic.Username, cfg.Auth.Basic.Password = "u", "p"
+	p := registry.NewOCI(registry.Info{ID: "r"}, registry.NewClient(u, up.Client(), nil))
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"r": p}).Handler())
+	defer s.Close()
+	resp, err := http.Get(s.URL + "/readyz") // unauthenticated by design
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 503 || strings.Contains(string(b), "secret") || !strings.Contains(string(b), `"r":"unreachable"`) {
+		t.Fatalf("readyz %d %s", resp.StatusCode, b)
+	}
+}
