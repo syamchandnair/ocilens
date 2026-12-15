@@ -3,57 +3,57 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: stowage-sa
+  name: ocilens-sa
   namespace: platform-tools
   annotations:
     azure.workload.identity/client-id: "<client-id>"
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: stowage, namespace: platform-tools, labels: {app: stowage}}
+metadata: {name: ocilens, namespace: platform-tools, labels: {app: ocilens}}
 spec:
   replicas: 2
-  selector: {matchLabels: {app: stowage}}
+  selector: {matchLabels: {app: ocilens}}
   template:
     metadata:
       labels:
-        app: stowage
+        app: ocilens
         azure.workload.identity/use: "true"   # must be on the POD, not the Deployment
     spec:
-      serviceAccountName: stowage-sa
+      serviceAccountName: ocilens-sa
       securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
-        - name: stowage
-          image: ghcr.io/your-org/stowage:v1.0.0
-          args: ["--config=/etc/stowage/config.yaml"]
+        - name: ocilens
+          image: ghcr.io/your-org/ocilens:v1.0.0
+          args: ["--config=/etc/ocilens/config.yaml"]
           ports: [{containerPort: 8080, name: http}]
-          envFrom: [{secretRef: {name: stowage-secrets}}]
-          volumeMounts: [{name: config, mountPath: /etc/stowage, readOnly: true}]
+          envFrom: [{secretRef: {name: ocilens-secrets}}]
+          volumeMounts: [{name: config, mountPath: /etc/ocilens, readOnly: true}]
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           livenessProbe: {httpGet: {path: /healthz, port: http}}
           readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 30}
           resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}
-      volumes: [{name: config, configMap: {name: stowage-config}}]
+      volumes: [{name: config, configMap: {name: ocilens-config}}]
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: stowage, namespace: platform-tools}
+metadata: {name: ocilens, namespace: platform-tools}
 spec:
-  selector: {app: stowage}
+  selector: {app: ocilens}
   ports: [{port: 80, targetPort: http}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: stowage
+  name: ocilens
   namespace: platform-tools
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt-prod
 spec:
   ingressClassName: nginx
-  tls: [{hosts: [stowage.internal.company.com], secretName: stowage-tls}]
+  tls: [{hosts: [ocilens.internal.company.com], secretName: ocilens-tls}]
   rules:
-    - host: stowage.internal.company.com
+    - host: ocilens.internal.company.com
       http:
         paths:
-          - {path: /, pathType: Prefix, backend: {service: {name: stowage, port: {number: 80}}}}
+          - {path: /, pathType: Prefix, backend: {service: {name: ocilens, port: {number: 80}}}}

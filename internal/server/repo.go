@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"stowage/internal/registry"
+	"ocilens/internal/registry"
 )
 
 var (

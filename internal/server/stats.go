@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"stowage/internal/registry"
+	"ocilens/internal/registry"
 )
 
 // Dashboard statistics are gathered in the background, one registry at a time,

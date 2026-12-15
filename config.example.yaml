@@ -1,11 +1,11 @@
-# Stowage configuration. ${ENV_VAR} is expanded in values; a missing variable fails startup.
+# OCILens configuration. ${ENV_VAR} is expanded in values; a missing variable fails startup.
 server:
   port: 8080
-  basePath: "/"          # e.g. "/stowage" behind a subpath Ingress
+  basePath: "/"          # e.g. "/ocilens" behind a subpath Ingress
   cacheTTL: 30s          # catalog/tag listings are cached this long (mutations invalidate)
   readTimeout: 15s
   writeTimeout: 120s
-  title: Stowage
+  title: OCILens
   stats: auto            # overview dashboard: auto | manual (manual = only when you press Refresh)
   statsTTL: 15m          # auto mode: re-collect after this long (and after deletes/locks)
   statsConcurrency: 8    # parallel per-repository lookups per registry
@@ -17,9 +17,9 @@ auth:
   mode: basic
   basic:
     username: admin
-    password: "${STOWAGE_ADMIN_PASSWORD}"
+    password: "${OCILENS_ADMIN_PASSWORD}"
   proxy:
-    userHeader: ""        # empty = X-Stowage-User, X-Auth-Request-Email, X-Auth-Request-User, X-Forwarded-User
+    userHeader: ""        # empty = X-OCILens-User, X-Auth-Request-Email, X-Auth-Request-User, X-Forwarded-User
 
 registries:
   # AKS Workload Identity / managed identity / service principal env vars / az login (dev).
@@ -48,7 +48,7 @@ registries:
     type: acr
     url: companydev.azurecr.io
     authType: token
-    username: stowage-rw
+    username: ocilens-rw
     password: "${DEV_ACR_TOKEN}"
     allowDelete: true
 

@@ -1,4 +1,4 @@
-// Command stowage serves the Container Registry Explorer web UI.
+// Command ocilens serves the Container Registry Explorer web UI.
 package main
 
 import (
@@ -13,15 +13,15 @@ import (
 	"syscall"
 	"time"
 
-	"stowage/internal/config"
-	"stowage/internal/registry"
-	"stowage/internal/server"
+	"ocilens/internal/config"
+	"ocilens/internal/registry"
+	"ocilens/internal/server"
 )
 
 var version = "dev"
 
 func main() {
-	cfgPath := flag.String("config", envOr("STOWAGE_CONFIG", "/etc/stowage/config.yaml"), "path to config.yaml")
+	cfgPath := flag.String("config", envOr("OCILENS_CONFIG", "/etc/ocilens/config.yaml"), "path to config.yaml")
 	port := flag.Int("port", 0, "listen port (overrides server.port)")
 	showVer := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -66,7 +66,7 @@ func main() {
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	log.Printf("stowage %s listening on %s (basePath %q)", version, srv.Addr, cfg.Server.BasePath)
+	log.Printf("ocilens %s listening on %s (basePath %q)", version, srv.Addr, cfg.Server.BasePath)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

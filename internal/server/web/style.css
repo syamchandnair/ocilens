@@ -1,4 +1,4 @@
-/* Stowage — design tokens.
+/* OCILens — design tokens.
    One accent (harbor teal). Elevation comes from surface contrast; the only shadow is --float,
    used by layers that hover above the page. Weights: 400 and 600 only. */
 :root{

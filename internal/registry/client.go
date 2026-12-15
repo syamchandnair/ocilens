@@ -150,7 +150,7 @@ func (c *Client) send(ctx context.Context, method, p string, hdr http.Header, bo
 	if authz != "" {
 		req.Header.Set("Authorization", authz)
 	}
-	req.Header.Set("User-Agent", "stowage/1.0")
+	req.Header.Set("User-Agent", "ocilens/1.0")
 	return c.hc.Do(req)
 }
 

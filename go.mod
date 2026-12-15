@@ -1,4 +1,4 @@
-module stowage
+module ocilens
 
 go 1.23
 

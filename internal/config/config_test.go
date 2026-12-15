@@ -9,7 +9,7 @@ func TestParseExpandsEnvAndDefaults(t *testing.T) {
 	t.Setenv("TOK", "s3cret")
 	c, err := Parse([]byte(`
 # ${NOT_SET_BUT_COMMENTED}
-server: {basePath: "stowage/"}
+server: {basePath: "ocilens/"}
 registries:
   - {id: dev, url: foo.azurecr.io, authType: token, username: u, password: "${TOK}"}
 `))
@@ -20,7 +20,7 @@ registries:
 	if r.Password != "s3cret" || r.Type != "acr" || r.AllowDelete {
 		t.Fatalf("unexpected: %+v", r) // deletes must default to off
 	}
-	if c.Server.BasePath != "/stowage" || c.Server.Port != 8080 || c.Auth.Mode != "none" {
+	if c.Server.BasePath != "/ocilens" || c.Server.Port != 8080 || c.Auth.Mode != "none" {
 		t.Fatalf("defaults: %+v", c.Server)
 	}
 }

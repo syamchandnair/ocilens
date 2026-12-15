@@ -1,5 +1,5 @@
 'use strict';
-// Stowage UI — dependency-free. All DOM is built with h()/textContent, never innerHTML with data.
+// OCILens UI — dependency-free. All DOM is built with h()/textContent, never innerHTML with data.
 
 const ICONS = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -56,7 +56,7 @@ async function api(path, opts = {}) {
     catch (e) {
       clearTimeout(to);
       if (idempotent && attempt < 2) { await sleep(600 * 2 ** attempt); continue; }
-      const err = new Error(e.name === 'AbortError' ? 'The request timed out.' : 'Lost connection to Stowage (network error, or a proxy/ingress timeout in front of it).');
+      const err = new Error(e.name === 'AbortError' ? 'The request timed out.' : 'Lost connection to OCILens (network error, or a proxy/ingress timeout in front of it).');
       err.network = true; throw err;
     }
     clearTimeout(to);

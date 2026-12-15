@@ -12,7 +12,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 
-	"stowage/internal/config"
+	"ocilens/internal/config"
 )
 
 var acrAudience = map[string]string{

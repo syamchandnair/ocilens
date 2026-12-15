@@ -1,4 +1,4 @@
-// Package auth implements inbound (user -> Stowage) authentication.
+// Package auth implements inbound (user -> OCILens) authentication.
 package auth
 
 import (
@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"stowage/internal/config"
+	"ocilens/internal/config"
 )
 
 type ctxKey struct{}
@@ -40,14 +40,14 @@ func Middleware(cfg config.Auth, public func(*http.Request) bool, next http.Hand
 			okU := subtle.ConstantTimeCompare(gotU[:], wantU[:])
 			okP := subtle.ConstantTimeCompare(gotP[:], wantP[:])
 			if !ok || okU&okP != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="Stowage", charset="UTF-8"`)
+				w.Header().Set("WWW-Authenticate", `Basic realm="OCILens", charset="UTF-8"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
 			next.ServeHTTP(w, with(r, u))
 		})
 	case "proxy":
-		headers := []string{"X-Stowage-User", "X-Auth-Request-Email", "X-Auth-Request-User", "X-Forwarded-User"}
+		headers := []string{"X-OCILens-User", "X-Auth-Request-Email", "X-Auth-Request-User", "X-Forwarded-User"}
 		if h := cfg.Proxy.UserHeader; h != "" {
 			headers = []string{h}
 		}

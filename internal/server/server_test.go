@@ -18,9 +18,9 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 
-	"stowage/internal/config"
-	"stowage/internal/registry"
-	"stowage/internal/server"
+	"ocilens/internal/config"
+	"ocilens/internal/registry"
+	"ocilens/internal/server"
 )
 
 type fakeTag struct {
@@ -405,7 +405,7 @@ func TestBasePathAndSearch(t *testing.T) {
 }
 
 func TestBasePathAndCSRF(t *testing.T) {
-	cfg := &config.Config{Server: config.Server{BasePath: "/stowage", CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "none"},
+	cfg := &config.Config{Server: config.Server{BasePath: "/ocilens", CacheTTL: time.Second, Title: "t"}, Auth: config.Auth{Mode: "none"},
 		Registries: []config.Registry{{ID: "r", AllowDelete: true}}}
 	f := &fakeACR{repos: map[string][]*fakeTag{}}
 	up := httptest.NewServer(f)
@@ -428,23 +428,23 @@ func TestBasePathAndCSRF(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if c, b := get("/stowage/", nil); c != 200 || !strings.Contains(b, `<base href="/stowage/">`) {
+	if c, b := get("/ocilens/", nil); c != 200 || !strings.Contains(b, `<base href="/ocilens/">`) {
 		t.Fatalf("base injection: %d %s", c, b)
 	}
-	if c, b := get("/stowage/", map[string]string{"X-Forwarded-Prefix": "/team/tools"}); c != 200 || !strings.Contains(b, `<base href="/team/tools/">`) {
+	if c, b := get("/ocilens/", map[string]string{"X-Forwarded-Prefix": "/team/tools"}); c != 200 || !strings.Contains(b, `<base href="/team/tools/">`) {
 		t.Fatalf("X-Forwarded-Prefix: %s", b)
 	}
-	if _, b := get("/stowage/", map[string]string{"X-Forwarded-Prefix": `/"><script>alert(1)</script>`}); strings.Contains(b, "<script>alert") {
+	if _, b := get("/ocilens/", map[string]string{"X-Forwarded-Prefix": `/"><script>alert(1)</script>`}); strings.Contains(b, "<script>alert") {
 		t.Fatal("unsafe forwarded prefix must be ignored")
 	}
 	if c, _ := get("/api/v1/config/ui", nil); c != 404 {
 		t.Fatalf("API must only exist under base path, got %d", c)
 	}
-	if c, _ := get("/stowage/api/v1/config/ui", nil); c != 200 {
+	if c, _ := get("/ocilens/api/v1/config/ui", nil); c != 200 {
 		t.Fatal("api under base path")
 	}
 	// cross-origin mutation is rejected
-	req, _ := http.NewRequest("POST", s.URL+"/stowage/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
+	req, _ := http.NewRequest("POST", s.URL+"/ocilens/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
 	req.Header.Set("Origin", "https://evil.example")
 	req.Header.Set("Content-Type", "application/json")
 	resp, _ := http.DefaultClient.Do(req)
@@ -452,7 +452,7 @@ func TestBasePathAndCSRF(t *testing.T) {
 		t.Fatalf("CSRF: got %d", resp.StatusCode)
 	}
 	// non-JSON content type is rejected (blocks form-post CSRF)
-	req, _ = http.NewRequest("POST", s.URL+"/stowage/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
+	req, _ = http.NewRequest("POST", s.URL+"/ocilens/api/v1/registries/r/repositories/a/lock", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "text/plain")
 	resp, _ = http.DefaultClient.Do(req)
 	if resp.StatusCode != 415 {

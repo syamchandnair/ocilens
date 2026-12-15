@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"stowage/internal/auth"
-	"stowage/internal/cache"
-	"stowage/internal/config"
-	"stowage/internal/registry"
+	"ocilens/internal/auth"
+	"ocilens/internal/cache"
+	"ocilens/internal/config"
+	"ocilens/internal/registry"
 )
 
 //go:embed web

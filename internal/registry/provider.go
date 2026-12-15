@@ -1,4 +1,4 @@
-// Package registry defines the provider abstraction used by RegExplorer and
+// Package registry defines the provider abstraction used by OCILens and
 // ships two implementations: a generic OCI/Docker-V2 provider and an Azure
 // Container Registry (ACR) provider that layers the ACR-specific REST API
 // (/acr/v1) on top for timestamps, locks and untagged-manifest views.

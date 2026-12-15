@@ -1,4 +1,4 @@
-# Stowage — container registry explorer
+# OCILens — container registry explorer
 
 A lightweight, self-hosted, multi-registry **file-explorer UI for container registries**, with first-class
 **Azure Container Registry (ACR)** support and a provider interface for other OCI registries.
@@ -15,15 +15,15 @@ A lightweight, self-hosted, multi-registry **file-explorer UI for container regi
 ## Run
 
 ```bash
-go build -o stowage ./cmd/stowage
-STOWAGE_ADMIN_PASSWORD=change-me ./stowage --config config.example.yaml   # http://localhost:8080
-docker build -t stowage . ; go test -race ./...
+go build -o ocilens ./cmd/ocilens
+OCILENS_ADMIN_PASSWORD=change-me ./ocilens --config config.example.yaml   # http://localhost:8080
+docker build -t ocilens . ; go test -race ./...
 ```
 See `config.example.yaml` (every option commented), `deploy/docker-compose.yml`, `deploy/kubernetes/`.
 
 ## Overview dashboard
 
-The landing page (`#/`, also the **Stowage** logo and the *All registries* entry in the switcher) consolidates every
+The landing page (`#/`, also the **OCILens** logo and the *All registries* entry in the switcher) consolidates every
 registry: totals for registries / repositories / tags / manifests / stale repositories, one card per registry with its own
 numbers and activity-age bar, a combined *repository activity by age* chart, and tables of the largest, most recently
 updated and stale (cleanup-candidate) repositories across all registries. Clicking a repository opens it.
@@ -39,7 +39,7 @@ The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry)
   (`GET /acr/v1/{repo}`), so nothing is listed per tag. Registries are read in the background by a bounded pool
   (`server.statsConcurrency`, default 8) with live progress on the card; the UI polls only while a collection runs.
 * **Freshness:** `server.stats: auto` (default) collects on first view and again after `server.statsTTL` (15m) or after a
-  delete/lock through Stowage. `manual` collects only when you press *Collect statistics* / *Refresh* (use it for registries
+  delete/lock through OCILens. `manual` collects only when you press *Collect statistics* / *Refresh* (use it for registries
   with very many repositories, where a full pass costs thousands of API calls).
 * **Limits:** generic OCI registries expose repository names only, so their cards show repository counts. Storage size is not
   shown: the registry data plane does not report it (it lives in the Azure management plane). A registry whose credentials fail
@@ -58,7 +58,7 @@ The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry)
 | Audit | one JSON line per mutation on stdout: `actor, remote_ip, registry_id, repository, target, outcome` |
 
 Untag (`DELETE /acr/v1/{repo}/_tags/{tag}`) and delete-manifest (`DELETE /v2/{repo}/manifests/{digest}`) are
-separate choices in the UI. Generic OCI registries only delete by digest; Stowage refuses to do that for a
+separate choices in the UI. Generic OCI registries only delete by digest; OCILens refuses to do that for a
 single tag if another tag points at the same manifest.
 
 ## Inbound authentication (`auth.mode`)
@@ -75,7 +75,7 @@ The identity needs, per registry: catalog list, repository read, and (only where
 metadata-write. In registries using *RBAC Registry + ABAC Repository Permissions* use the built-in
 **Container Registry Repository Reader / Writer / Contributor** and **Catalog Lister** roles; in classic mode
 `AcrPull` + `AcrDelete` (or Contributor). Verify role names against current Azure docs for your registry's permission mode.
-For AKS Workload Identity: federate the managed identity with the `stowage-sa` ServiceAccount, annotate it with the
+For AKS Workload Identity: federate the managed identity with the `ocilens-sa` ServiceAccount, annotate it with the
 client id, and set label `azure.workload.identity/use: "true"` **on the pod template**.
 
 ## HTTP API (`${basePath}/api/v1`)

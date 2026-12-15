@@ -148,7 +148,7 @@ func (c *Config) normalize() error {
 		s.StatsWorkers = 8
 	}
 	if s.Title == "" {
-		s.Title = "Stowage"
+		s.Title = "OCILens"
 	}
 	switch c.Auth.Mode {
 	case "":

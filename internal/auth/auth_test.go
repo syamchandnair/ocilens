@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"stowage/internal/config"
+	"ocilens/internal/config"
 )
 
 func run(cfg config.Auth, mut func(*http.Request), path string) *httptest.ResponseRecorder {
