@@ -95,6 +95,12 @@ func (o *OCI) TagsPage(ctx context.Context, repo, cursor string, limit int) (*Ta
 		for i, n := range names {
 			if n == cursor {
 				names = names[i+1:]
+				// A full page that ends at the cursor means the registry honours
+				// n but not last: later pages are unreachable. Fail rather than
+				// pass a partial list off as complete.
+				if len(names) == 0 && len(r.Tags) == limit {
+					return nil, &APIError{Status: 502, Message: "registry ignores the tag pagination marker (last); cannot list past the first page"}
+				}
 				break
 			}
 		}
@@ -187,6 +193,20 @@ func (o *OCI) headDigest(ctx context.Context, repo, ref string) (string, error) 
 		return "", errorFrom(resp)
 	}
 	return resp.Header.Get("Docker-Content-Digest"), nil
+}
+
+// MediaType returns a manifest's media type from a HEAD request (no body, no
+// config blob), for listings that do not carry it.
+func (o *OCI) MediaType(ctx context.Context, repo, ref string) (string, error) {
+	resp, err := o.c.Do(ctx, http.MethodHead, "/v2/"+escRepo(repo)+"/manifests/"+ref, http.Header{"Accept": {acceptManifests}}, nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return "", errorFrom(resp)
+	}
+	return resp.Header.Get("Content-Type"), nil
 }
 
 func (o *OCI) Manifests(ctx context.Context, repo string) ([]ManifestInfo, error) {

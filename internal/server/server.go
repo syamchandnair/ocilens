@@ -41,6 +41,7 @@ type Server struct {
 	tags   *cache.Cache[[]registry.Tag]
 	counts *cache.Cache[int]
 	mans   *cache.Cache[[]registry.ManifestInfo]
+	kids   *cache.Cache[map[string]bool] // digests referenced by image indexes, per repository
 	health *cache.Cache[map[string]string]
 	stats  *statsStore
 }
@@ -53,6 +54,7 @@ func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
 		tags:   cache.New[[]registry.Tag](cfg.Server.CacheTTL),
 		counts: cache.New[int](cfg.Server.CacheTTL),
 		mans:   cache.New[[]registry.ManifestInfo](cfg.Server.CacheTTL),
+		kids:   cache.New[map[string]bool](cfg.Server.CacheTTL),
 		health: cache.New[map[string]string](cfg.Server.CacheTTL),
 	}
 	for _, rc := range cfg.Registries {
