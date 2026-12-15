@@ -9,8 +9,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'   # newest patch release: stdlib security fixes
           check-latest: true
@@ -22,7 +22,7 @@ jobs:
   helm-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
       - run: helm lint deploy/helm/ocilens
       - run: helm template t deploy/helm/ocilens --set ingress.enabled=true --set azureWorkloadIdentity.enabled=true --set azureWorkloadIdentity.clientId=x > /dev/null
