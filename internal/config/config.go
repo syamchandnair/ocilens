@@ -27,7 +27,14 @@ type Server struct {
 	Stats        string        `yaml:"stats"`            // auto (default) | manual
 	StatsTTL     time.Duration `yaml:"statsTTL"`         // how long dashboard numbers stay fresh (auto mode)
 	StatsWorkers int           `yaml:"statsConcurrency"` // parallel per-repository lookups per registry
+	// StatsSizes adds image sizes to the dashboard and folder tiles (ACR). It
+	// lists every manifest of every repository, so it costs one call per 100
+	// manifests. nil = true.
+	StatsSizes *bool `yaml:"statsSizes"`
 }
+
+// Sizes reports whether image sizes are collected.
+func (s Server) Sizes() bool { return s.StatsSizes == nil || *s.StatsSizes }
 
 type Auth struct {
 	Mode  string `yaml:"mode"` // none | basic | proxy
@@ -59,10 +66,18 @@ type Registry struct {
 	Owner string `yaml:"owner"`
 	// APIURL is the GitHub REST API base for ghcr (default https://api.github.com).
 	APIURL string `yaml:"apiUrl"`
+	// AzureResourceID is the ACR's Azure resource ID
+	// (/subscriptions/…/resourceGroups/…/providers/Microsoft.ContainerRegistry/registries/…).
+	// With it, OCILens reads the registry's storage use from the Azure
+	// management API (the figure the portal shows). Needs an Azure authType and
+	// Reader on the registry resource.
+	AzureResourceID string `yaml:"azureResourceId"`
 	// Repositories is a fixed repository list, used instead of the registry's own
 	// listing (for registries without /v2/_catalog, or to show only some repositories).
 	Repositories []string `yaml:"repositories"`
 }
+
+var acrResourceID = regexp.MustCompile(`(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[-\w._()]{1,90}/providers/Microsoft\.ContainerRegistry/registries/[A-Za-z0-9]{5,50}$`)
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
@@ -185,6 +200,9 @@ func (c *Config) normalize() error {
 		}
 		if r.Name == "" {
 			r.Name = r.ID
+		}
+		if r.AzureResourceID != "" && !acrResourceID.MatchString(r.AzureResourceID) {
+			return fmt.Errorf("registry %q: azureResourceId must look like /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ContainerRegistry/registries/<name>", r.ID)
 		}
 		if r.Type == "" {
 			r.Type = "oci"

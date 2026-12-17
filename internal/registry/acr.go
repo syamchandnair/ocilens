@@ -14,7 +14,10 @@ import (
 // ACR extends the OCI provider with the Azure Container Registry REST API
 // (/acr/v1), which exposes per-tag timestamps, lock attributes and untagged
 // manifests that the plain V2 API cannot.
-type ACR struct{ *OCI }
+type ACR struct {
+	*OCI
+	arm *armStorage // optional: storage use from the Azure management API
+}
 
 func NewACR(info Info, c *Client) *ACR {
 	info.Type = "acr"

@@ -38,7 +38,10 @@ func New(rc config.Registry) (Provider, error) {
 	}
 	hc := &http.Client{Transport: tr, Timeout: 90 * time.Second}
 
-	var auth Authenticator
+	var (
+		auth Authenticator
+		cred azcore.TokenCredential
+	)
 	if rc.Type == "ghcr" && rc.AuthType == "" && rc.Password != "" {
 		rc.AuthType = "token" // a PAT works for both the registry and the Packages API
 	}
@@ -51,7 +54,7 @@ func New(rc config.Registry) (Provider, error) {
 		if rc.Type != "acr" {
 			return nil, fmt.Errorf("registry %q: authType %q is only valid for type acr", rc.ID, rc.AuthType)
 		}
-		cred, err := azureCredential(rc)
+		cred, err = azureCredential(rc)
 		if err != nil {
 			return nil, fmt.Errorf("registry %q: %w", rc.ID, err)
 		}
@@ -68,7 +71,14 @@ func New(rc config.Registry) (Provider, error) {
 	c := NewClient(u, hc, auth)
 	switch rc.Type {
 	case "acr":
-		return NewACR(info, c), nil
+		a := NewACR(info, c)
+		if rc.AzureResourceID != "" {
+			if cred == nil {
+				return nil, fmt.Errorf("registry %q: azureResourceId needs an Azure authType (default_azure_credential, workload_identity, managed_identity, client_secret or azure_cli)", rc.ID)
+			}
+			a.WithStorage(&http.Client{Timeout: 30 * time.Second}, cred, armEndpoint[rc.Cloud], rc.AzureResourceID)
+		}
+		return a, nil
 	case "ghcr":
 		var api *ghAPI
 		if rc.Owner != "" && rc.Password != "" {

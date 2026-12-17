@@ -40,6 +40,7 @@ type Server struct {
 	repos   *cache.Cache[[]string]
 	tags    *cache.Cache[[]registry.Tag]
 	counts  *cache.Cache[int]
+	sizes   *cache.Cache[int64] // image size per repository (sum of manifest sizes)
 	mans    *cache.Cache[[]registry.ManifestInfo]
 	kids    *cache.Cache[*indexSet] // what image indexes reference, per repository
 	idxMu   sync.Mutex
@@ -55,7 +56,10 @@ func New(cfg *config.Config, providers map[string]registry.Provider) *Server {
 		repos:  cache.New[[]string](cfg.Server.CacheTTL),
 		tags:   cache.New[[]registry.Tag](cfg.Server.CacheTTL),
 		counts: cache.New[int](cfg.Server.CacheTTL),
-		mans:   cache.New[[]registry.ManifestInfo](cfg.Server.CacheTTL),
+		// Sizes cost a full manifest listing: keep them as long as the dashboard
+		// numbers; deletes through OCILens drop them (invalidate).
+		sizes: cache.New[int64](max(cfg.Server.StatsTTL, cfg.Server.CacheTTL)).WithLoadTimeout(10 * time.Minute),
+		mans:  cache.New[[]registry.ManifestInfo](cfg.Server.CacheTTL),
 		// As fresh as the listings, so a newly pushed index is seen; rescans
 		// are cheap because index manifests are reused from idxBase. A scan
 		// of a huge repository may run long in the background.
@@ -82,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/stats/refresh", s.handleStatsRefresh)
 	api.HandleFunc("GET /api/v1/registries/{reg}/tree", s.handleTree)
 	api.HandleFunc("GET /api/v1/registries/{reg}/tag-counts", s.handleTagCounts)
+	api.HandleFunc("GET /api/v1/registries/{reg}/sizes", s.handleSizes)
 	api.HandleFunc("/api/v1/registries/{reg}/repositories/{rest...}", s.handleRepo)
 	api.HandleFunc("/", s.handleStatic)
 
@@ -236,6 +241,7 @@ func (s *Server) tagList(ctx context.Context, id, repo string, fresh bool) ([]re
 func (s *Server) invalidate(id, repo string) {
 	s.tags.InvalidatePrefix(cacheKey(id, repo))
 	s.counts.InvalidatePrefix(cacheKey(id, repo))
+	s.sizes.InvalidatePrefix(cacheKey(id, repo))
 	s.mans.InvalidatePrefix(cacheKey(id, repo))
 	s.repos.InvalidatePrefix(cacheKey(id))
 	s.markStatsDirty(id)
@@ -248,11 +254,12 @@ func (s *Server) handleUIConfig(w http.ResponseWriter, r *http.Request) {
 		registry.Info
 		AllowDelete    bool `json:"allowDelete"`
 		RequireConfirm bool `json:"requireConfirm"`
+		Sizes          bool `json:"sizes"` // image sizes available (dashboard, folder tiles)
 	}
 	out := make([]regOut, 0, len(s.order))
 	for _, id := range s.order {
 		g := s.regs[id]
-		out = append(out, regOut{g.p.Info(), g.allowDelete, g.requireConfirm})
+		out = append(out, regOut{g.p.Info(), g.allowDelete, g.requireConfirm, s.sizesFor(g)})
 	}
 	writeJSON(w, 200, map[string]any{
 		"title": s.cfg.Server.Title, "authMode": s.cfg.Auth.Mode, "user": auth.Actor(r.Context()), "registries": out,

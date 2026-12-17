@@ -22,6 +22,7 @@ config:
   #   name: Production ACR
   #   url: https://myprod.azurecr.io
   #   authType: workload_identity
+  #   azureResourceId: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/myprod  # storage used (Reader role)
   #   allowDelete: false
   # - id: gh
   #   name: GitHub packages

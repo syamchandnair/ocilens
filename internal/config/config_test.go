@@ -27,11 +27,12 @@ registries:
 
 func TestParseErrors(t *testing.T) {
 	for name, y := range map[string]string{
-		"missing env": "registries:\n  - {id: a, url: x, password: \"${DEFINITELY_UNSET_VAR}\"}",
-		"dup id":      "registries:\n  - {id: a, url: x}\n  - {id: a, url: y}",
-		"bad id":      "registries:\n  - {id: \"a/b\", url: x}",
-		"basic empty": "auth: {mode: basic}\nregistries:\n  - {id: a, url: x}",
-		"bad mode":    "auth: {mode: oidc}\nregistries:\n  - {id: a, url: x}",
+		"missing env":           "registries:\n  - {id: a, url: x, password: \"${DEFINITELY_UNSET_VAR}\"}",
+		"dup id":                "registries:\n  - {id: a, url: x}\n  - {id: a, url: y}",
+		"bad id":                "registries:\n  - {id: \"a/b\", url: x}",
+		"basic empty":           "auth: {mode: basic}\nregistries:\n  - {id: a, url: x}",
+		"bad mode":              "auth: {mode: oidc}\nregistries:\n  - {id: a, url: x}",
+		"bad azure resource id": "registries:\n  - {id: a, url: x.azurecr.io, azureResourceId: /subscriptions/x/resourceGroups/g}",
 	} {
 		if _, err := Parse([]byte(y)); err == nil {
 			t.Errorf("%s: expected error", name)
@@ -55,5 +56,13 @@ func TestParseGHCR(t *testing.T) {
 	}
 	if _, err := Parse([]byte("registries:\n  - {id: gh, type: ghcr}")); err == nil {
 		t.Fatal("ghcr without owner or repositories must fail")
+	}
+}
+
+func TestParseAzureResourceID(t *testing.T) {
+	const id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-platform/providers/Microsoft.ContainerRegistry/registries/myregistry"
+	c, err := Parse([]byte("registries:\n  - {id: a, url: myregistry.azurecr.io, authType: default_azure_credential, azureResourceId: " + id + "}"))
+	if err != nil || c.Registries[0].AzureResourceID != id {
+		t.Fatalf("valid resource id rejected: %v %+v", err, c)
 	}
 }
