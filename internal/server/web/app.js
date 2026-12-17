@@ -25,6 +25,7 @@ function h(tag, attrs, ...kids) {
 const $ = (s, r = document) => r.querySelector(s);
 
 // ---------- formatting ----------
+const sizeText = n => n == null ? '—' : n === 0 ? '0 B' : fmtSize(n);
 const fmtSize = n => { if (!n) return '—'; const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; };
 const shortDigest = d => d ? d.replace('sha256:', '').slice(0, 12) : '';
 function ago(iso) {
@@ -39,7 +40,7 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
   sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
-  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, tagCounts: {}, enter: true, bulkShown: false, mapReg: '' };
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, tagCounts: {}, sizes: {}, folderSizes: {}, topBy: 'tags', enter: true, bulkShown: false, mapReg: '' };
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -85,18 +86,18 @@ async function route() {
   S.path = path; S.sel = new Set(); S.tags = []; S.mans = null; S.manMap = {}; S.view = 'tags'; S.filter = ''; S.drawer = null; S.show = SHOW_STEP; S.loadToken++; S.tagLoader = S.manLoader = null;
   expandTo(path); render();
   const n = findNode(path);
-  if (n && n.isRepo) loadRepo(); else loadCounts();
+  if (n && n.isRepo) loadRepo(); else { loadCounts(); loadSizes(); }
 }
 function expandTo(path) { const p = path.split('/'); for (let i = 1; i < p.length; i++) S.expanded.add(p.slice(0, i).join('/')); }
 function findNode(path) { if (!path) return S.tree; let n = S.tree; for (const p of path.split('/')) { n = n && (n.children || []).find(c => c.name === p); if (!n) return null; } return n; }
 
 async function loadTree(refresh) {
-  if (refresh) S.tagCounts = {};
+  if (refresh) { S.tagCounts = {}; S.sizes = {}; S.folderSizes = {}; }
   S.loading = true; render();
   try { const r = await api(`registries/${encodeURIComponent(S.reg)}/tree${refresh ? '?refresh=1' : ''}`); S.tree = r.tree; }
   catch (e) { S.tree = { children: [], count: 0 }; S.error = e.message; toast('Loading repositories failed: ' + e.message, true); }
   S.loading = false; render();
-  if (refresh) loadCounts();
+  if (refresh) { loadCounts(); loadSizes(); }
 }
 // Listings stream in bounded pages (the server caps each page by count and time),
 // so even repositories with a huge number of tags never need one long request.
@@ -230,13 +231,57 @@ async function loadCounts() {
     scheduleRender();
   }
 }
+// Image sizes for a folder page: repository tiles are computed on demand (cached on the server;
+// slow ones come back as pending and are asked for again), folder tiles and the page total
+// are summed from the last dashboard collection.
+async function loadSizes() {
+  const r = S.reg && curReg(), n = S.tree && findNode(S.path);
+  if (!r || !r.sizes || !n || n.isRepo) return;
+  const token = S.loadToken, reg = S.reg, base = `registries/${encodeURIComponent(reg)}/sizes?`, kids = n.children || [];
+  let folders = [S.path, ...kids.filter(c => !c.isRepo).map(c => c.path)].filter(f => !(ckey(reg, f) in S.folderSizes));
+  let repos = kids.filter(c => c.isRepo && !(ckey(reg, c.path) in S.sizes)).map(c => c.path);
+  for (let tries = 0; (folders.length || repos.length) && tries < 40; tries++) {
+    if (tries) await sleep(3000);
+    const nextF = tries % 5 ? folders : [], nextR = [];  // folder sums: ask every 15 s until a collection has them
+    for (let i = 0; i < (tries % 5 ? 0 : folders.length); i += 50) {
+      const batch = folders.slice(i, i + 50);
+      try {
+        const res = await api(base + batch.map(f => 'folder=' + encodeURIComponent(f)).join('&'));
+        if (S.loadToken !== token) return;
+        for (const f of batch) if (res.folders[f]) S.folderSizes[ckey(reg, f)] = res.folders[f]; else nextF.push(f);  // not collected yet
+      } catch { if (S.loadToken !== token) return; }
+      scheduleRender();
+    }
+    for (let i = 0; i < repos.length; i += 25) {
+      const batch = repos.slice(i, i + 25);
+      try {
+        const res = await api(base + batch.map(x => 'repo=' + encodeURIComponent(x)).join('&'));
+        if (S.loadToken !== token) return;
+        for (const x of batch) {
+          if (x in res.sizes) S.sizes[ckey(reg, x)] = res.sizes[x];
+          else if (res.pending.includes(x)) nextR.push(x);
+          else S.sizes[ckey(reg, x)] = null;  // unreadable
+        }
+      } catch { if (S.loadToken !== token) return; for (const x of batch) S.sizes[ckey(reg, x)] = null; }
+      scheduleRender();
+    }
+    folders = nextF; repos = nextR;
+  }
+}
+// Shown size for a folder sum ({size, unknown}): a lower bound when some repositories were unreadable.
+const folderSizeText = f => (f.unknown ? '≥ ' : '') + sizeText(f.size);
+const sizeTitle = 'Image size: the sum of compressed image sizes. Layers shared between images are counted once per image, so registry storage is usually smaller.';
 function tileCount(c) {
   const r = curReg(), nested = (c.children || []).length;
-  if (!c.isRepo) return `${c.count.toLocaleString()} repositor${c.count === 1 ? 'y' : 'ies'}`;
+  if (!c.isRepo) {
+    const f = S.folderSizes[ckey(S.reg, c.path)];
+    return `${c.count.toLocaleString()} repositor${c.count === 1 ? 'y' : 'ies'}` + (f ? ' · ' + folderSizeText(f) : '');
+  }
   const v = S.tagCounts[ckey(S.reg, c.path)], suffix = nested ? ` · ${c.count - 1} nested` : '';
+  const z = S.sizes[ckey(S.reg, c.path)], size = r.sizes && z != null ? ' · ' + sizeText(z) : '';
   if (!r.capabilities.repoStats) return 'repository' + suffix;
   if (v === undefined) return [h('span', { class: 'skel', style: 'display:inline-block;width:64px;height:12px;vertical-align:-1px' }), suffix];
-  return v === null ? 'repository' + suffix : `${v.toLocaleString()} tag${v === 1 ? '' : 's'}` + suffix;
+  return (v === null ? 'repository' : `${v.toLocaleString()} tag${v === 1 ? '' : 's'}`) + size + suffix;
 }
 function skeleton() {
   return h('div', {}, h('div', { class: 'skel', style: 'height:14px;width:180px;margin-bottom:16px' }), h('div', { class: 'skel', style: 'height:38px;width:min(420px,70%);margin-bottom:28px' }),
@@ -245,10 +290,11 @@ function skeleton() {
 function folderView(n) {
   const kids = n.children || [];
   return h('div', {}, crumbs(), h('h1', {}, S.path ? S.path.split('/').pop() : curReg().name),
-    h('div', { class: 'sub' }, `${n.count.toLocaleString()} repositor${n.count === 1 ? 'y' : 'ies'}`, h('button', { class: 'btn ghost', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
+    h('div', { class: 'sub' }, `${n.count.toLocaleString()} repositor${n.count === 1 ? 'y' : 'ies'}`,
+      S.folderSizes[ckey(S.reg, S.path)] ? h('span', { title: sizeTitle }, '· ' + folderSizeText(S.folderSizes[ckey(S.reg, S.path)]) + ' image size') : null, h('button', { class: 'btn ghost', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
     kids.length ? h('div', { class: 'tiles' }, kids.map(c => h('button', { class: 'tile', onclick: () => { if ((c.children || []).length) S.expanded.add(c.path); go(S.reg, c.path); } },
       icon(c.isRepo ? 'box' : 'folder'), h('div', { class: 'n' }, c.name),
-      h('div', { class: 'c' }, tileCount(c))))) : h('div', { class: 'empty' }, 'Empty.'));
+      h('div', { class: 'c', title: curReg().sizes ? sizeTitle : null }, tileCount(c))))) : h('div', { class: 'empty' }, 'Empty.'));
 }
 
 // ----- repository view -----
@@ -520,8 +566,8 @@ function ageBar(age, labels) {
   return h('div', { class: 'agebar', role: 'img', 'aria-label': 'Repositories by age of last update: ' + age.map((n, i) => `${labels[i]}: ${n}`).join(', ') },
     age.map((n, i) => n ? h('span', { style: `flex:${n};background:${AGE_COLORS[i]}`, title: `${labels[i]}: ${num(n)} repositories` }) : null));
 }
-function repoTable(title, hint, rows, cols) {
-  return h('div', { class: 'panel' }, h('h3', {}, title), hint ? h('div', { class: 'hint' }, hint) : null,
+function repoTable(title, hint, rows, cols, tools) {
+  return h('div', { class: 'panel' }, tools ? h('div', { style: 'display:flex;align-items:center;gap:12px' }, h('h3', { style: 'flex:1' }, title), tools) : h('h3', {}, title), hint ? h('div', { class: 'hint' }, hint) : null,
     rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Repository'), cols.map(c => h('th', { class: c.num ? 'num' : '' }, c.label)))),
       h('tbody', {}, rows.map(r => h('tr', {}, h('td', {}, h('span', { class: 'badge' }, regName(r.registry)), ' ', h('button', { class: 'link', title: r.repo, onclick: () => { expandTo(r.repo); go(r.registry, r.repo); } }, r.repo)),
         cols.map(c => h('td', { class: c.num ? 'num' : '' }, c.cell(r))))))) : h('div', { class: 'muted', style: 'padding:8px 0' }, 'Nothing to show.'));
@@ -537,7 +583,8 @@ function regCard(st) {
     h('div', { class: 'card-nums' },
       h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || (st.state === 'error' && !st.repos) ? '—' : num(st.repos || st.total)), h('div', { class: 'muted' }, 'repositories')),
       st.detail ? [h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.tags ? '—' : num(st.tags)), h('div', { class: 'muted' }, 'tags')),
-        h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.manifests ? '—' : num(st.manifests)), h('div', { class: 'muted' }, 'manifests'))] : null),
+        h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.manifests ? '—' : num(st.manifests)), h('div', { class: 'muted' }, 'manifests'))] : null,
+      st.sizes ? h('div', { title: sizeTitle }, h('div', { class: 'n' }, st.state !== 'done' && !st.size ? '—' : (st.sizeUnknown ? '≥ ' : '') + sizeText(st.size)), h('div', { class: 'muted' }, 'image size')) : null),
     !st.detail ? h('div', { class: 'muted', style: 'font-size:12.5px' }, st.type === 'ghcr' ? 'Repository names only here; open a repository for its tags and history.' : 'Generic OCI registries expose repository names only; tag and manifest counts need ACR.') : null,
     busy ? h('div', {}, h('div', { class: 'progress' }, h('span', { style: `width:${pct}%` })), h('div', { class: 'muted', style: 'font-size:12.5px' }, st.total ? `Reading repositories ${num(st.done)} / ${num(st.total)}` : 'Listing repositories…')) : null,
     st.detail && st.state === 'done' ? [ageBar(st.age, S.stats.ageLabels), h('div', { class: 'muted', style: 'font-size:12.5px' }, `${num(st.staleRepos)} stale (no update in ${S.stats.staleDays}+ days)`, st.failed ? ` · ${num(st.failed)} repositories unreadable` : '')] : null,
@@ -546,21 +593,21 @@ function regCard(st) {
 }
 
 // Numbers count up once, then stay put: re-renders (polling) continue from the value last shown.
-function countUp(key, value) {
+function countUp(key, value, fmt = num) {
   const el = h('span', { class: 'tnum' }), from = S.shown[key] || 0;
-  if (from === value || REDUCED) { S.shown[key] = value; el.textContent = num(value); return el; }
+  if (from === value || REDUCED) { S.shown[key] = value; el.textContent = fmt(value); return el; }
   const tk = S.tk[key] = (S.tk[key] || 0) + 1, t0 = performance.now(), dur = 900;
-  el.textContent = num(from);
+  el.textContent = fmt(from);
   (function f(t) {
     if (S.tk[key] !== tk) return;
     const p = Math.min(1, (t - t0) / dur), v = Math.round(from + (value - from) * (1 - Math.pow(1 - p, 3)));
-    S.shown[key] = v; el.textContent = num(v);
+    S.shown[key] = v; el.textContent = fmt(v);
     if (p < 1) requestAnimationFrame(f);
   })(t0);
   return el;
 }
-function big(key, label, value, tone, sub) {
-  return h('div', { class: 'big' + (tone ? ' ' + tone : '') }, h('div', { class: 'v' }, countUp(key, value)), h('div', { class: 'l' }, label), sub ? h('div', { class: 'muted', style: 'font-size:12.5px' }, sub) : null);
+function big(key, label, value, tone, sub, fmt) {
+  return h('div', { class: 'big' + (tone ? ' ' + tone : '') }, h('div', { class: 'v' }, countUp(key, value, fmt)), h('div', { class: 'l' }, label), sub ? h('div', { class: 'muted', style: 'font-size:12.5px' }, sub) : null);
 }
 
 // Squarified treemap (Bruls et al.): lays items (sorted by weight, descending) into W×H.
@@ -625,6 +672,8 @@ function dashboard() {
   const n = `${t.registries} registr${t.registries === 1 ? 'y' : 'ies'}`;
   const status = busy ? [`Reading ${t.collecting} of ${n}… totals are partial until it finishes.`] : last ? [`${n}, ${t.writable} writable. Updated `, when(last), '.'] : [`${n} configured.`];
   const done = st.registries.filter(r => r.detail && r.state === 'done');
+  const bySize = t.sizes && S.topBy === 'size';
+  const sizeCol = t.sizes ? { label: 'Size', num: true, cell: r => sizeText(r.size) } : null;
   return h('div', {},
     h('section', { class: 'band dark hero' }, h('div', { class: 'wrap' },
       h('div', { class: 'eyebrow' }, 'Overview'),
@@ -634,6 +683,7 @@ function dashboard() {
       S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : null,
       t.errors ? h('div', { class: 'note err', style: 'max-width:640px' }, `${t.errors} registr${t.errors === 1 ? 'y' : 'ies'} could not be read. Details are on the cards below.`) : null,
       h('div', { class: 'bigs' }, big('repos', 'Repositories', t.repos), big('tags', 'Tags', t.tags), big('manifests', 'Manifests', t.manifests),
+        t.sizes ? Object.assign(big('size', 'Image size', t.size, 'size', t.sizeUnknown ? `at least; ${num(t.sizeUnknown)} repositories unreadable` : 'shared layers counted per image', sizeText), { title: sizeTitle }) : null,
         big('stale', 'Stale repositories', t.staleRepos, t.staleRepos ? 'warn' : '', `no update in ${st.staleDays}+ days`)))),
     h('section', { class: 'band light' }, h('div', { class: 'wrap' },
       h('div', { class: 'sect-h' }, h('div', {}, h('h2', {}, 'Registries'), h('p', {}, 'Open one to browse, filter and clean up.'))),
@@ -648,9 +698,10 @@ function dashboard() {
         done.map(r => h('div', { class: 'agerow' }, h('span', { class: 'agelabel', title: r.name }, r.name), ageBar(r.age, st.ageLabels), h('span', { class: 'muted num' }, num(r.age.reduce((a, b) => a + b, 0))))),
         h('div', { class: 'legend' }, st.ageLabels.map((l, i) => h('span', {}, h('i', { style: `background:${AGE_COLORS[i]}` }), `${l} (${num(t.age[i])})`)))) : null,
       h('div', { class: 'two' },
-        repoTable('Largest repositories', 'by number of tags', st.top, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Updated', cell: r => when(r.updatedAt) }]),
-        repoTable('Recently updated', 'latest pushes across all registries', st.recent, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Updated', cell: r => when(r.updatedAt) }])),
-      repoTable('Cleanup candidates', `repositories not updated in ${st.staleDays}+ days, oldest first`, st.stale, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Last update', cell: r => when(r.updatedAt) }]))));
+        repoTable('Largest repositories', bySize ? 'by image size' : 'by number of tags', bySize ? st.topSize : st.top, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, sizeCol, sizeCol ? null : { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Updated', cell: r => when(r.updatedAt) }].filter(Boolean),
+          t.sizes ? h('div', { class: 'seg' }, [['tags', 'Tags'], ['size', 'Size']].map(([k, l]) => h('button', { class: S.topBy === k ? 'on' : '', onclick: () => { S.topBy = k; render(); } }, l))) : null),
+        repoTable('Recently updated', 'latest pushes across all registries', st.recent, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, sizeCol, { label: 'Updated', cell: r => when(r.updatedAt) }].filter(Boolean))),
+      repoTable('Cleanup candidates', `repositories not updated in ${st.staleDays}+ days, oldest first`, st.stale, [{ label: 'Tags', num: true, cell: r => num(r.tags) }, sizeCol, { label: 'Manifests', num: true, cell: r => num(r.manifests) }, { label: 'Last update', cell: r => when(r.updatedAt) }].filter(Boolean)))));
 }
 
 // ----- command palette -----

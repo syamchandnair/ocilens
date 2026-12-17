@@ -1003,3 +1003,82 @@ func TestDeletingIndexDuringRescan(t *testing.T) {
 		t.Fatalf("after its index is gone the manifest may be deleted: %v", out)
 	}
 }
+
+func TestImageSizes(t *testing.T) {
+	now := time.Now()
+	f := &fakeACR{repos: map[string][]*fakeTag{ // the fake reports 1000 bytes per tagged manifest
+		"platform/api":   {{"v3", dg('c'), now, false}, {"v2", dg('b'), now, false}, {"v2-alias", dg('b'), now, false}, {"multi", dg('9'), now, false}},
+		"platform/web":   {{"latest", dg('d'), now, false}},
+		"legacy/tool":    {{"1.0", dg('e'), now.Add(-400 * 24 * time.Hour), false}, {"0.9", dg('f'), now.Add(-500 * 24 * time.Hour), false}},
+		"legacy/ancient": {{"x", dg('1'), now.Add(-900 * 24 * time.Hour), false}},
+	}, index: map[string][]string{dg('9'): {dg('c')}}} // an index is not counted: its platform manifests are
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	auth := &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"}
+	acr := registry.NewACR(registry.Info{ID: "prod", Name: "Prod", Host: u.Host}, registry.NewClient(u, up.Client(), auth))
+	plain := registry.NewOCI(registry.Info{ID: "plain", Name: "Plain", Host: u.Host}, registry.NewClient(u, up.Client(), auth))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "auto", StatsTTL: time.Hour, StatsWorkers: 3},
+		Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "prod", AllowDelete: true}, {ID: "plain"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"prod": acr, "plain": plain}).Handler())
+	defer s.Close()
+
+	out := waitStats(t, s.URL)
+	tot := out["totals"].(map[string]any)
+	if tot["sizes"] != true || tot["size"] != 6000.0 || tot["sizeUnknown"] != 0.0 {
+		t.Fatalf("totals: %v", tot)
+	}
+	regs := out["registries"].([]any)
+	if p := regs[0].(map[string]any); p["sizes"] != true || p["size"] != 6000.0 {
+		t.Fatalf("prod: %v", p)
+	}
+	if p := regs[1].(map[string]any); p["sizes"] != false || p["size"] != 0.0 {
+		t.Fatalf("generic OCI reports no sizes: %v", p)
+	}
+	if top := out["topSize"].([]any); len(top) != 4 || top[0].(map[string]any)["size"] != 2000.0 || top[3].(map[string]any)["size"] != 1000.0 {
+		t.Fatalf("topSize: %v", top)
+	}
+	if st := out["stale"].([]any); st[0].(map[string]any)["size"] != 1000.0 {
+		t.Fatalf("cleanup candidates carry sizes: %v", st)
+	}
+
+	base := s.URL + "/api/v1/registries/prod/sizes?"
+	_, got := call(t, "GET", base+"repo=platform/web&repo=legacy/tool&folder=&folder=platform&folder=legacy", nil)
+	if fmt.Sprint(got["sizes"]) != "map[legacy/tool:2000 platform/web:1000]" {
+		t.Fatalf("repository sizes: %v", got)
+	}
+	if fmt.Sprint(got["folders"]) != "map[:map[size:6000 unknown:0] legacy:map[size:3000 unknown:0] platform:map[size:3000 unknown:0]]" {
+		t.Fatalf("folder sizes: %v", got["folders"])
+	}
+	if code, _ := call(t, "GET", base+"repo=../x", nil); code != 400 {
+		t.Fatalf("invalid repository: %d", code)
+	}
+	if _, got := call(t, "GET", s.URL+"/api/v1/registries/plain/sizes?repo=a", nil); got["supported"] != false {
+		t.Fatalf("generic OCI: %v", got)
+	}
+
+	// A delete through OCILens drops the cached size.
+	call(t, "DELETE", s.URL+"/api/v1/registries/prod/repositories/platform/web/tags/latest?mode=manifest", nil)
+	if _, got := call(t, "GET", base+"repo=platform/web", nil); fmt.Sprint(got["sizes"]) != "map[platform/web:0]" {
+		t.Fatalf("size after delete: %v", got)
+	}
+}
+
+func TestImageSizesCanBeTurnedOff(t *testing.T) {
+	off := false
+	f := &fakeACR{repos: map[string][]*fakeTag{"a": {{"1", dg('a'), time.Now(), false}}}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	acr := registry.NewACR(registry.Info{ID: "prod"}, registry.NewClient(u, up.Client(), &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"}))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "auto", StatsTTL: time.Hour, StatsWorkers: 1, StatsSizes: &off},
+		Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "prod"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"prod": acr}).Handler())
+	defer s.Close()
+	if tot := waitStats(t, s.URL)["totals"].(map[string]any); tot["sizes"] != false {
+		t.Fatalf("sizes must be off: %v", tot)
+	}
+	if _, got := call(t, "GET", s.URL+"/api/v1/registries/prod/sizes?repo=a", nil); got["supported"] != false {
+		t.Fatalf("endpoint must report unsupported: %v", got)
+	}
+}

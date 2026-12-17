@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,7 @@ type repoRow struct {
 	Manifests int        `json:"manifests"`
 	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
 	CreatedAt *time.Time `json:"createdAt,omitempty"`
+	Size      *int64     `json:"size,omitempty"` // image size in bytes; nil when unknown
 }
 
 // mapCell is one repository in the fleet map: name, tag count and the age
@@ -61,9 +63,13 @@ type regStats struct {
 	Repos       int        `json:"repos"`
 	Tags        int64      `json:"tags"`
 	Manifests   int64      `json:"manifests"`
+	Sizes       bool       `json:"sizes"`       // image sizes are collected for this registry
+	Size        int64      `json:"size"`        // sum of repository image sizes, bytes
+	SizeUnknown int        `json:"sizeUnknown"` // repositories whose size could not be read
 	StaleRepos  int        `json:"staleRepos"`
 	Age         []int      `json:"age"`
 	Top         []repoRow  `json:"top"`
+	TopSize     []repoRow  `json:"topSize"` // largest by image size
 	Recent      []repoRow  `json:"recent"`
 	Stale       []repoRow  `json:"stale"`
 	Map         []mapCell  `json:"map"`       // largest repositories, compact, for the fleet map
@@ -72,6 +78,7 @@ type regStats struct {
 
 	attempted time.Time
 	dirty     bool
+	repoSizes map[string]int64 // last collection, per repository (-1 = unknown)
 }
 
 type statsStore struct {
@@ -84,8 +91,35 @@ func (s *Server) initStats() {
 	for _, id := range s.order {
 		i := s.regs[id].p.Info()
 		s.stats.m[id] = &regStats{ID: id, Name: i.Name, Type: i.Type, Host: i.Host, AllowDelete: s.regs[id].allowDelete,
-			Detail: i.Capabilities.RepoStats, State: "idle", Age: make([]int, len(ageLabels))}
+			Detail: i.Capabilities.RepoStats, Sizes: s.sizesFor(s.regs[id]), State: "idle", Age: make([]int, len(ageLabels))}
 	}
+}
+
+// sizesFor reports whether image sizes are collected for a registry: the
+// manifest listing must carry sizes, which today means ACR (RepoStats).
+func (s *Server) sizesFor(g *reg) bool {
+	c := g.p.Info().Capabilities
+	return s.cfg.Server.Sizes() && c.RepoStats && c.ManifestListing
+}
+
+// repoSize is a repository's image size: the sum of the compressed sizes of
+// its manifests. Image indexes are left out because their platform manifests
+// are listed (and counted) on their own. Layers shared between manifests are
+// counted once per manifest, so registry storage is usually smaller.
+func (s *Server) repoSize(ctx context.Context, id string, g *reg, repo string, fresh bool) (int64, error) {
+	return s.sizes.Get(ctx, cacheKey(id, repo), fresh, func(c context.Context) (int64, error) {
+		ms, err := g.p.Manifests(c, repo)
+		if err != nil {
+			return 0, err
+		}
+		var n int64
+		for _, m := range ms {
+			if !isIndex(m.MediaType) {
+				n += m.Size
+			}
+		}
+		return n, nil
+	})
 }
 
 // markStatsDirty is called after a mutation so the next dashboard view refreshes.
@@ -148,6 +182,8 @@ func (s *Server) collect(id string) {
 
 	var (
 		rows   = make([]*registry.RepoStats, len(repos))
+		sizes  = make([]int64, len(repos))
+		withSz = s.sizesFor(g)
 		done   atomic.Int64
 		failed atomic.Int64
 		lastEr atomic.Value
@@ -166,6 +202,12 @@ func (s *Server) collect(id string) {
 						lastEr.Store(err.Error())
 					} else {
 						rows[i] = rs
+						sizes[i] = -1
+						if withSz {
+							if n, err := s.repoSize(ctx, id, g, repos[i], true); err == nil {
+								sizes[i] = n
+							}
+						}
 					}
 					done.Add(1)
 				}
@@ -210,7 +252,7 @@ func (s *Server) collect(id string) {
 
 	// Aggregate.
 	now := time.Now()
-	out := &regStats{Repos: len(repos), Failed: int(failed.Load()), Age: make([]int, len(ageLabels))}
+	out := &regStats{Repos: len(repos), Failed: int(failed.Load()), Age: make([]int, len(ageLabels)), repoSizes: map[string]int64{}}
 	var all []repoRow
 	for i, rs := range rows {
 		if rs == nil {
@@ -218,7 +260,17 @@ func (s *Server) collect(id string) {
 		}
 		out.Tags += int64(rs.TagCount)
 		out.Manifests += int64(rs.ManifestCount)
-		all = append(all, repoRow{Registry: id, Repo: repos[i], Tags: rs.TagCount, Manifests: rs.ManifestCount, UpdatedAt: rs.UpdatedAt, CreatedAt: rs.CreatedAt})
+		row := repoRow{Registry: id, Repo: repos[i], Tags: rs.TagCount, Manifests: rs.ManifestCount, UpdatedAt: rs.UpdatedAt, CreatedAt: rs.CreatedAt}
+		if withSz {
+			out.repoSizes[repos[i]] = sizes[i]
+			if sizes[i] >= 0 {
+				out.Size += sizes[i]
+				row.Size = &sizes[i]
+			} else {
+				out.SizeUnknown++
+			}
+		}
+		all = append(all, row)
 		if rs.UpdatedAt != nil {
 			age := now.Sub(*rs.UpdatedAt)
 			b := len(ageBounds)
@@ -235,6 +287,7 @@ func (s *Server) collect(id string) {
 		}
 	}
 	out.Top = topRows(all, func(a, b repoRow) bool { return a.Tags > b.Tags }, nil)
+	out.TopSize = topRows(all, bySize, func(r repoRow) bool { return r.Size != nil })
 	{
 		sorted := append([]repoRow(nil), all...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Tags > sorted[j].Tags })
@@ -265,9 +318,19 @@ func (s *Server) collect(id string) {
 	st.State, st.Error, st.Done, st.Total, st.Failed = "done", "", len(repos), len(repos), out.Failed
 	st.Repos, st.Tags, st.Manifests, st.StaleRepos, st.Age = out.Repos, out.Tags, out.Manifests, out.StaleRepos, out.Age
 	st.Top, st.Recent, st.Stale = out.Top, out.Recent, out.Stale
+	st.Size, st.SizeUnknown, st.TopSize, st.repoSizes = out.Size, out.SizeUnknown, out.TopSize, out.repoSizes
 	st.Map, st.MapOthers = out.Map, out.MapOthers
 	st.CollectedAt = &now
 	s.stats.mu.Unlock()
+}
+
+func bySize(a, b repoRow) bool { return sz(a) > sz(b) }
+
+func sz(r repoRow) int64 {
+	if r.Size == nil {
+		return -1
+	}
+	return *r.Size
 }
 
 func upd(r repoRow) time.Time {
@@ -295,15 +358,18 @@ func topRows(rows []repoRow, less func(a, b repoRow) bool, keep func(repoRow) bo
 }
 
 type statsTotals struct {
-	Registries int   `json:"registries"`
-	Writable   int   `json:"writable"`
-	Repos      int   `json:"repos"`
-	Tags       int64 `json:"tags"`
-	Manifests  int64 `json:"manifests"`
-	StaleRepos int   `json:"staleRepos"`
-	Collecting int   `json:"collecting"`
-	Errors     int   `json:"errors"`
-	Age        []int `json:"age"`
+	Registries  int   `json:"registries"`
+	Writable    int   `json:"writable"`
+	Repos       int   `json:"repos"`
+	Tags        int64 `json:"tags"`
+	Manifests   int64 `json:"manifests"`
+	Size        int64 `json:"size"`        // image size over registries that report it
+	SizeUnknown int   `json:"sizeUnknown"` // repositories whose size could not be read
+	Sizes       bool  `json:"sizes"`       // at least one registry reports sizes
+	StaleRepos  int   `json:"staleRepos"`
+	Collecting  int   `json:"collecting"`
+	Errors      int   `json:"errors"`
+	Age         []int `json:"age"`
 }
 
 // handleStats returns the current snapshot and kicks off any due collections.
@@ -341,12 +407,13 @@ func (s *Server) writeStats(w http.ResponseWriter) {
 	for _, id := range s.order {
 		cp := *s.stats.m[id]
 		cp.Age = append([]int(nil), cp.Age...)
+		cp.repoSizes = nil
 		regs = append(regs, cp)
 	}
 	s.stats.mu.Unlock()
 
 	t := statsTotals{Registries: len(regs), Age: make([]int, len(ageLabels))}
-	var top, recent, stale []repoRow
+	var top, topSize, recent, stale []repoRow
 	for _, st := range regs {
 		if st.AllowDelete {
 			t.Writable++
@@ -361,6 +428,10 @@ func (s *Server) writeStats(w http.ResponseWriter) {
 		t.Tags += st.Tags
 		t.Manifests += st.Manifests
 		t.StaleRepos += st.StaleRepos
+		t.Size += st.Size
+		t.SizeUnknown += st.SizeUnknown
+		t.Sizes = t.Sizes || st.Sizes
+		topSize = append(topSize, st.TopSize...)
 		for i, n := range st.Age {
 			t.Age[i] += n
 		}
@@ -369,8 +440,106 @@ func (s *Server) writeStats(w http.ResponseWriter) {
 	writeJSON(w, 200, map[string]any{
 		"mode": s.cfg.Server.Stats, "ttlSeconds": int(s.cfg.Server.StatsTTL.Seconds()), "ageLabels": ageLabels, "staleDays": int(staleAfter.Hours() / 24),
 		"totals": t, "registries": regs,
-		"top":    topRows(top, func(a, b repoRow) bool { return a.Tags > b.Tags }, nil),
-		"recent": topRows(recent, func(a, b repoRow) bool { return upd(a).After(upd(b)) }, nil),
-		"stale":  topRows(stale, func(a, b repoRow) bool { return upd(a).Before(upd(b)) }, nil),
+		"top":     topRows(top, func(a, b repoRow) bool { return a.Tags > b.Tags }, nil),
+		"topSize": topRows(topSize, bySize, nil),
+		"recent":  topRows(recent, func(a, b repoRow) bool { return upd(a).After(upd(b)) }, nil),
+		"stale":   topRows(stale, func(a, b repoRow) bool { return upd(a).Before(upd(b)) }, nil),
 	})
+}
+
+// folderSize sums the collected sizes of the repositories under folder ("" =
+// the whole registry). ok=false until a collection with sizes has finished.
+func (s *Server) folderSize(id, folder string) (size int64, unknown int, ok bool) {
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	st := s.stats.m[id]
+	if st == nil || st.repoSizes == nil {
+		return 0, 0, false
+	}
+	for repo, n := range st.repoSizes {
+		if folder != "" && !strings.HasPrefix(repo, folder+"/") {
+			continue
+		}
+		if n < 0 {
+			unknown++
+		} else {
+			size += n
+		}
+	}
+	return size, unknown, true
+}
+
+// sizeBudget bounds how long one sizes request waits; sizes not ready by then
+// are reported as pending and keep loading in the background.
+var sizeBudget = 20 * time.Second
+
+// handleSizes returns image sizes for repositories (computed on demand, cached)
+// and for folders (summed from the last dashboard collection). The UI fills
+// folder pages in with it.
+func (s *Server) handleSizes(w http.ResponseWriter, r *http.Request) {
+	g := s.lookup(w, r)
+	if g == nil {
+		return
+	}
+	if !s.sizesFor(g) {
+		writeJSON(w, 200, map[string]any{"supported": false})
+		return
+	}
+	q := r.URL.Query()
+	repos, folders := q["repo"], q["folder"]
+	if len(repos) > 50 || len(folders) > 50 {
+		writeErr(w, 400, "at most 50 repositories and 50 folders per request")
+		return
+	}
+	for _, x := range append(append([]string(nil), repos...), folders...) {
+		if x != "" && !validRepo(x) {
+			writeErr(w, 400, "invalid repository name")
+			return
+		}
+	}
+	id := r.PathValue("reg")
+	type folderOut struct {
+		Size    int64 `json:"size"`
+		Unknown int   `json:"unknown"`
+	}
+	fs := map[string]folderOut{}
+	for _, f := range folders {
+		if n, unk, ok := s.folderSize(id, f); ok {
+			fs[f] = folderOut{n, unk}
+		}
+	}
+	if len(folders) > 0 && len(fs) == 0 {
+		s.maybeCollect(id, false) // folder sums come from the collection (auto mode starts one)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), sizeBudget)
+	defer cancel()
+	var (
+		mu      sync.Mutex
+		sizes   = map[string]int64{}
+		pending = []string{}
+		failed  = []string{}
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, 6)
+	)
+	for _, repo := range repos {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			n, err := s.repoSize(ctx, id, g, repo, false)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				sizes[repo] = n
+			case ctx.Err() != nil && r.Context().Err() == nil:
+				pending = append(pending, repo) // still loading in the background
+			default:
+				failed = append(failed, repo)
+			}
+		}()
+	}
+	wg.Wait()
+	writeJSON(w, 200, map[string]any{"supported": true, "sizes": sizes, "pending": pending, "failed": failed, "folders": fs})
 }

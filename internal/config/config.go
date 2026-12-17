@@ -27,7 +27,14 @@ type Server struct {
 	Stats        string        `yaml:"stats"`            // auto (default) | manual
 	StatsTTL     time.Duration `yaml:"statsTTL"`         // how long dashboard numbers stay fresh (auto mode)
 	StatsWorkers int           `yaml:"statsConcurrency"` // parallel per-repository lookups per registry
+	// StatsSizes adds image sizes to the dashboard and folder tiles (ACR). It
+	// lists every manifest of every repository, so it costs one call per 100
+	// manifests. nil = true.
+	StatsSizes *bool `yaml:"statsSizes"`
 }
+
+// Sizes reports whether image sizes are collected.
+func (s Server) Sizes() bool { return s.StatsSizes == nil || *s.StatsSizes }
 
 type Auth struct {
 	Mode  string `yaml:"mode"` // none | basic | proxy

@@ -201,16 +201,29 @@ tables). The fleet map is a treemap of the 400 largest repositories: area follow
 the age of the last update; hover for details, click to open. `Ctrl/Cmd+K` (or `/`) opens a command palette that searches
 repositories across every registry; `Esc` closes layers. Animations are skipped under `prefers-reduced-motion`.
 Folder pages show a tag count on each repository tile (ACR only), loaded in the background via `GET /api/v1/registries/{reg}/tag-counts?repo=…` (max 50 per call, cached for `cacheTTL`).
+
+**Image sizes (ACR):** the dashboard shows the total image size, each registry card its own, and the *Largest
+repositories* table can rank by size (the other tables show a Size column too). On a registry's folder pages the page
+header shows the folder's total, folder tiles their totals, and repository tiles their own size.
+A repository's image size is the sum of the compressed sizes of its manifests, as ACR reports them; image indexes are
+left out because their platform manifests are counted on their own. **Layers shared between images are counted once per
+image**, so actual registry storage (deduplicated, as billed) is usually smaller. Folder and registry totals come from
+the last dashboard collection; repository tiles are computed on demand via
+`GET /api/v1/registries/{reg}/sizes?repo=…&folder=…` (max 50 of each per call) and cached for `server.statsTTL`.
+Sizes cost one manifest listing per repository (one call per 100 manifests); set `server.statsSizes: false` to turn
+them off on very large registries.
+
 The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry) and `mapOthers` for each ACR registry.
 
 * **How it stays cheap:** ACR returns tag and manifest counts plus timestamps for a repository in one call
-  (`GET /acr/v1/{repo}`), so nothing is listed per tag. Registries are read in the background by a bounded pool
+  (`GET /acr/v1/{repo}`), so no tag is listed. Image sizes add a manifest listing per repository (see above). Registries are read in the background by a bounded pool
   (`server.statsConcurrency`, default 8) with live progress on the card; the UI polls only while a collection runs.
 * **Freshness:** `server.stats: auto` (default) collects on first view and again after `server.statsTTL` (15m) or after a
   delete/lock through OCILens. `manual` collects only when you press *Collect statistics* / *Refresh* (use it for registries
   with very many repositories, where a full pass costs thousands of API calls).
-* **Limits:** generic OCI registries expose repository names only, so their cards show repository counts. Storage size is not
-  shown: the registry data plane does not report it (it lives in the Azure management plane). A registry whose credentials fail
+* **Limits:** generic OCI registries expose repository names only, so their cards show repository counts and no sizes (GHCR
+  too). Deduplicated storage is not shown: the registry data plane does not report it (it lives in the Azure management
+  plane). A registry whose credentials fail
   shows the error on its card instead of zeros; repositories that cannot be read are counted as *unreadable*.
 
 ## Safety model (all enforced **server-side**, not just in the UI)
@@ -249,6 +262,7 @@ client id, and set label `azure.workload.identity/use: "true"` **on the pod temp
 ## HTTP API (`${basePath}/api/v1`)
 
 `GET config/ui` · `GET search?q=` · `GET stats` · `POST stats/refresh` `{registry?}` · `GET registries/{id}/tree[?q=&refresh=1]` ·
+`GET registries/{id}/tag-counts?repo=…` · `GET registries/{id}/sizes?repo=…&folder=…` ·
 `GET …/repositories/{repo}/tags[?limit=&cursor=]` · `GET …/repositories/{repo}/manifests[?limit=&cursor=]` (ACR) ·
 (listings are **paged**: follow `nextCursor` until it is absent) · `GET …/repositories/{repo}/inspect?ref={tag|digest}` (or `…/inspect/{tag|digest}`) ·
 `DELETE …/repositories/{repo}/tags/{tag}[?mode=untag|manifest&confirm=]` ·
