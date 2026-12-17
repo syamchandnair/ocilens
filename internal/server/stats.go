@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -49,32 +50,35 @@ type mapCell struct {
 const mapMax = 300
 
 type regStats struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Type        string     `json:"type"`
-	Host        string     `json:"host"`
-	AllowDelete bool       `json:"allowDelete"`
-	Detail      bool       `json:"detail"`          // false: only the repository count is available (generic OCI)
-	State       string     `json:"state"`           // idle | collecting | done | error
-	Error       string     `json:"error,omitempty"` // set when state == error
-	Done        int        `json:"done"`
-	Total       int        `json:"total"`
-	Failed      int        `json:"failed"` // repositories whose counters could not be read
-	Repos       int        `json:"repos"`
-	Tags        int64      `json:"tags"`
-	Manifests   int64      `json:"manifests"`
-	Sizes       bool       `json:"sizes"`       // image sizes are collected for this registry
-	Size        int64      `json:"size"`        // sum of repository image sizes, bytes
-	SizeUnknown int        `json:"sizeUnknown"` // repositories whose size could not be read
-	StaleRepos  int        `json:"staleRepos"`
-	Age         []int      `json:"age"`
-	Top         []repoRow  `json:"top"`
-	TopSize     []repoRow  `json:"topSize"` // largest by image size
-	Recent      []repoRow  `json:"recent"`
-	Stale       []repoRow  `json:"stale"`
-	Map         []mapCell  `json:"map"`       // largest repositories, compact, for the fleet map
-	MapOthers   int        `json:"mapOthers"` // repositories not in Map
-	CollectedAt *time.Time `json:"collectedAt,omitempty"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Type         string     `json:"type"`
+	Host         string     `json:"host"`
+	AllowDelete  bool       `json:"allowDelete"`
+	Detail       bool       `json:"detail"`          // false: only the repository count is available (generic OCI)
+	State        string     `json:"state"`           // idle | collecting | done | error
+	Error        string     `json:"error,omitempty"` // set when state == error
+	Done         int        `json:"done"`
+	Total        int        `json:"total"`
+	Failed       int        `json:"failed"` // repositories whose counters could not be read
+	Repos        int        `json:"repos"`
+	Tags         int64      `json:"tags"`
+	Manifests    int64      `json:"manifests"`
+	Sizes        bool       `json:"sizes"`                  // image sizes are collected for this registry
+	Size         int64      `json:"size"`                   // sum of repository image sizes, bytes
+	SizeUnknown  int        `json:"sizeUnknown"`            // repositories whose size could not be read
+	HasStorage   bool       `json:"hasStorage"`             // storage use is read from the Azure management API
+	Storage      *int64     `json:"storage,omitempty"`      // bytes stored (deduplicated, as the portal shows)
+	StorageError string     `json:"storageError,omitempty"` // why storage could not be read
+	StaleRepos   int        `json:"staleRepos"`
+	Age          []int      `json:"age"`
+	Top          []repoRow  `json:"top"`
+	TopSize      []repoRow  `json:"topSize"` // largest by image size
+	Recent       []repoRow  `json:"recent"`
+	Stale        []repoRow  `json:"stale"`
+	Map          []mapCell  `json:"map"`       // largest repositories, compact, for the fleet map
+	MapOthers    int        `json:"mapOthers"` // repositories not in Map
+	CollectedAt  *time.Time `json:"collectedAt,omitempty"`
 
 	attempted time.Time
 	dirty     bool
@@ -91,8 +95,22 @@ func (s *Server) initStats() {
 	for _, id := range s.order {
 		i := s.regs[id].p.Info()
 		s.stats.m[id] = &regStats{ID: id, Name: i.Name, Type: i.Type, Host: i.Host, AllowDelete: s.regs[id].allowDelete,
-			Detail: i.Capabilities.RepoStats, Sizes: s.sizesFor(s.regs[id]), State: "idle", Age: make([]int, len(ageLabels))}
+			Detail: i.Capabilities.RepoStats, Sizes: s.sizesFor(s.regs[id]), HasStorage: storageOf(s.regs[id]) != nil, State: "idle", Age: make([]int, len(ageLabels))}
 	}
+}
+
+// storageReporter is implemented by providers that can report the registry's
+// storage use (ACR with azureResourceId).
+type storageReporter interface {
+	HasStorage() bool
+	StorageUsed(ctx context.Context) (int64, error)
+}
+
+func storageOf(g *reg) storageReporter {
+	if sr, ok := g.p.(storageReporter); ok && sr.HasStorage() {
+		return sr
+	}
+	return nil
 }
 
 // sizesFor reports whether image sizes are collected for a registry: the
@@ -170,6 +188,29 @@ func (s *Server) collect(id string) {
 		st.State, st.Error = "error", err.Error()
 		s.stats.mu.Unlock()
 	}
+
+	// Storage use is one management-plane call, independent of the listing.
+	storageDone := make(chan struct{})
+	go func() {
+		defer close(storageDone)
+		sr := storageOf(g)
+		if sr == nil {
+			return
+		}
+		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		n, err := sr.StorageUsed(c)
+		s.stats.mu.Lock()
+		defer s.stats.mu.Unlock()
+		st := s.stats.m[id]
+		if err != nil {
+			st.StorageError = err.Error()
+			slog.Warn("registry storage unavailable", "registry_id", id, "error", err.Error())
+			return
+		}
+		st.Storage, st.StorageError = &n, ""
+	}()
+	defer func() { <-storageDone }()
 
 	repos, err := s.repoList(ctx, id, true)
 	if err != nil {
@@ -366,6 +407,8 @@ type statsTotals struct {
 	Size        int64 `json:"size"`        // image size over registries that report it
 	SizeUnknown int   `json:"sizeUnknown"` // repositories whose size could not be read
 	Sizes       bool  `json:"sizes"`       // at least one registry reports sizes
+	Storage     int64 `json:"storage"`     // storage used over registries that report it
+	StorageRegs int   `json:"storageRegs"` // registries whose storage is known
 	StaleRepos  int   `json:"staleRepos"`
 	Collecting  int   `json:"collecting"`
 	Errors      int   `json:"errors"`
@@ -408,6 +451,10 @@ func (s *Server) writeStats(w http.ResponseWriter) {
 		cp := *s.stats.m[id]
 		cp.Age = append([]int(nil), cp.Age...)
 		cp.repoSizes = nil
+		if cp.Storage != nil {
+			n := *cp.Storage
+			cp.Storage = &n
+		}
 		regs = append(regs, cp)
 	}
 	s.stats.mu.Unlock()
@@ -431,6 +478,10 @@ func (s *Server) writeStats(w http.ResponseWriter) {
 		t.Size += st.Size
 		t.SizeUnknown += st.SizeUnknown
 		t.Sizes = t.Sizes || st.Sizes
+		if st.Storage != nil {
+			t.Storage += *st.Storage
+			t.StorageRegs++
+		}
 		topSize = append(topSize, st.TopSize...)
 		for i, n := range st.Age {
 			t.Age[i] += n
@@ -541,5 +592,11 @@ func (s *Server) handleSizes(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
-	writeJSON(w, 200, map[string]any{"supported": true, "sizes": sizes, "pending": pending, "failed": failed, "folders": fs})
+	out := map[string]any{"supported": true, "sizes": sizes, "pending": pending, "failed": failed, "folders": fs}
+	s.stats.mu.Lock()
+	if st := s.stats.m[id]; st.Storage != nil {
+		out["storage"] = *st.Storage // registry storage (deduplicated), for the registry's top page
+	}
+	s.stats.mu.Unlock()
+	writeJSON(w, 200, out)
 }

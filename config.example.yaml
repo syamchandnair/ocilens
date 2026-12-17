@@ -30,6 +30,8 @@ registries:
     url: companyprod.azurecr.io
     authType: default_azure_credential
     allowDelete: false          # server-enforced: delete/lock requests get 403
+    # Optional: storage used as the Azure portal shows it (needs Reader on the registry resource).
+    # azureResourceId: /subscriptions/<subscription-id>/resourceGroups/<group>/providers/Microsoft.ContainerRegistry/registries/companyprod
     requireConfirm: true        # server-enforced typed confirmation (repo name)
 
   # Explicit service principal (other tenant, or no workload identity).

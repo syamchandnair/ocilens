@@ -1082,3 +1082,53 @@ func TestImageSizesCanBeTurnedOff(t *testing.T) {
 		t.Fatalf("endpoint must report unsupported: %v", got)
 	}
 }
+
+func TestRegistryStorageFromAzure(t *testing.T) {
+	now := time.Now()
+	f := &fakeACR{repos: map[string][]*fakeTag{"a/one": {{"1", dg('a'), now, false}}, "a/two": {{"1", dg('b'), now, false}}}}
+	up := httptest.NewServer(f)
+	defer up.Close()
+	fail := false
+	arm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail {
+			w.WriteHeader(403)
+			w.Write([]byte(`{"error":{"code":"AuthorizationFailed","message":"denied"}}`))
+			return
+		}
+		w.Write([]byte(`{"value":[{"name":"Size","currentValue":1500,"unit":"Bytes"}]}`))
+	}))
+	defer arm.Close()
+	u, _ := url.Parse(up.URL)
+	auth := &registry.EntraAuth{Cred: fakeCred{}, Audience: "https://containerregistry.azure.net"}
+	const rid = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.ContainerRegistry/registries/prod"
+	acr := registry.NewACR(registry.Info{ID: "prod", Name: "Prod", Host: u.Host}, registry.NewClient(u, up.Client(), auth)).WithStorage(arm.Client(), fakeCred{}, arm.URL, rid)
+	other := registry.NewACR(registry.Info{ID: "other", Name: "Other", Host: u.Host}, registry.NewClient(u, up.Client(), auth))
+	cfg := &config.Config{Server: config.Server{CacheTTL: time.Second, Stats: "auto", StatsTTL: time.Hour, StatsWorkers: 2},
+		Auth: config.Auth{Mode: "none"}, Registries: []config.Registry{{ID: "prod"}, {ID: "other"}}}
+	s := httptest.NewServer(server.New(cfg, map[string]registry.Provider{"prod": acr, "other": other}).Handler())
+	defer s.Close()
+
+	out := waitStats(t, s.URL)
+	tot := out["totals"].(map[string]any)
+	if tot["storage"] != 1500.0 || tot["storageRegs"] != 1.0 || tot["size"] != 4000.0 {
+		t.Fatalf("totals: %v", tot) // image size: 2 repos × 1000 per registry, both registries
+	}
+	regs := out["registries"].([]any)
+	if p := regs[0].(map[string]any); p["hasStorage"] != true || p["storage"] != 1500.0 {
+		t.Fatalf("prod: %v", p)
+	}
+	if p := regs[1].(map[string]any); p["hasStorage"] != false || p["storage"] != nil {
+		t.Fatalf("other has no resource id: %v", p)
+	}
+	if _, got := call(t, "GET", s.URL+"/api/v1/registries/prod/sizes?folder=", nil); got["storage"] != 1500.0 {
+		t.Fatalf("registry page storage: %v", got)
+	}
+
+	fail = true // a missing role is reported on the card; the rest still works
+	call(t, "POST", s.URL+"/api/v1/stats/refresh", map[string]string{"registry": "prod"})
+	out = waitStats(t, s.URL)
+	p := out["registries"].([]any)[0].(map[string]any)
+	if p["state"] != "done" || !strings.Contains(fmt.Sprint(p["storageError"]), "Reader") {
+		t.Fatalf("storage error: %v", p)
+	}
+}

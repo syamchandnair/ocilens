@@ -213,6 +213,24 @@ the last dashboard collection; repository tiles are computed on demand via
 Sizes cost one manifest listing per repository (one call per 100 manifests); set `server.statsSizes: false` to turn
 them off on very large registries.
 
+**Storage used (ACR, matches the Azure portal):** set `azureResourceId` on an ACR registry and OCILens also reads the
+registry's real, deduplicated storage from the Azure management API (*Registries – List Usages*, one call per
+collection, no load on the registry itself). It is shown as **Storage used** on the dashboard, the registry card and the
+registry's top page; image size is then shown alongside it. Requirements: an Azure `authType` (the same identity is
+used) and the **Reader** role on the registry resource. If the call fails (for example, the role is missing), the card
+says why and the rest of the dashboard is unaffected. For a geo-replicated registry the figure is the home region's,
+as in the portal (multiply by the number of replicas for the total billed).
+
+```yaml
+registries:
+  - id: prod
+    url: myregistry.azurecr.io
+    authType: workload_identity
+    azureResourceId: /subscriptions/<subscription-id>/resourceGroups/<group>/providers/Microsoft.ContainerRegistry/registries/myregistry
+```
+
+Storage per repository or folder is not available from Azure, so repository and folder figures are image sizes.
+
 The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry) and `mapOthers` for each ACR registry.
 
 * **How it stays cheap:** ACR returns tag and manifest counts plus timestamps for a repository in one call
@@ -222,8 +240,7 @@ The stats JSON carries a compact `map` (`[{r, t, a}]`, at most 300 per registry)
   delete/lock through OCILens. `manual` collects only when you press *Collect statistics* / *Refresh* (use it for registries
   with very many repositories, where a full pass costs thousands of API calls).
 * **Limits:** generic OCI registries expose repository names only, so their cards show repository counts and no sizes (GHCR
-  too). Deduplicated storage is not shown: the registry data plane does not report it (it lives in the Azure management
-  plane). A registry whose credentials fail
+  too). Deduplicated storage needs `azureResourceId` (see above). A registry whose credentials fail
   shows the error on its card instead of zeros; repositories that cannot be read are counted as *unreadable*.
 
 ## Safety model (all enforced **server-side**, not just in the UI)
@@ -256,6 +273,7 @@ The identity needs, per registry: catalog list, repository read, and (only where
 metadata-write. In registries using *RBAC Registry + ABAC Repository Permissions* use the built-in
 **Container Registry Repository Reader / Writer / Contributor** and **Catalog Lister** roles; in classic mode
 `AcrPull` + `AcrDelete` (or Contributor). Verify role names against current Azure docs for your registry's permission mode.
+For **Storage used** (`azureResourceId`), also assign **Reader** on the registry resource (management plane).
 For AKS Workload Identity: federate the managed identity with the `ocilens-sa` ServiceAccount, annotate it with the
 client id, and set label `azure.workload.identity/use: "true"` **on the pod template**.
 

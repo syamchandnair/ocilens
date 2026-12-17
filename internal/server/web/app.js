@@ -40,7 +40,7 @@ const segs = p => p.split('/').map(encodeURIComponent).join('/');
 // ---------- state ----------
 const S = { cfg: null, reg: null, tree: null, path: '', expanded: new Set(), tags: [], mans: null, view: 'tags',
   sel: new Set(), filter: '', sort: 'updated', order: 'desc', untaggedOnly: false, drawer: null, loading: false, treeFilter: '',
-  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, tagCounts: {}, sizes: {}, folderSizes: {}, topBy: 'tags', enter: true, bulkShown: false, mapReg: '' };
+  tagLoader: null, manLoader: null, manMap: {}, show: 300, loadToken: 0, home: false, stats: null, statsTimer: null, statsErr: null, shown: {}, tk: {}, tagCounts: {}, sizes: {}, folderSizes: {}, regStorage: {}, topBy: 'tags', enter: true, bulkShown: false, mapReg: '' };
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const PAGE = 500, SIZES_AUTO_MAX = 2000, SHOW_STEP = 300;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -92,7 +92,7 @@ function expandTo(path) { const p = path.split('/'); for (let i = 1; i < p.lengt
 function findNode(path) { if (!path) return S.tree; let n = S.tree; for (const p of path.split('/')) { n = n && (n.children || []).find(c => c.name === p); if (!n) return null; } return n; }
 
 async function loadTree(refresh) {
-  if (refresh) { S.tagCounts = {}; S.sizes = {}; S.folderSizes = {}; }
+  if (refresh) { S.tagCounts = {}; S.sizes = {}; S.folderSizes = {}; S.regStorage = {}; }
   S.loading = true; render();
   try { const r = await api(`registries/${encodeURIComponent(S.reg)}/tree${refresh ? '?refresh=1' : ''}`); S.tree = r.tree; }
   catch (e) { S.tree = { children: [], count: 0 }; S.error = e.message; toast('Loading repositories failed: ' + e.message, true); }
@@ -248,6 +248,7 @@ async function loadSizes() {
       try {
         const res = await api(base + batch.map(f => 'folder=' + encodeURIComponent(f)).join('&'));
         if (S.loadToken !== token) return;
+        if (res.storage != null) S.regStorage[reg] = res.storage;
         for (const f of batch) if (res.folders[f]) S.folderSizes[ckey(reg, f)] = res.folders[f]; else nextF.push(f);  // not collected yet
       } catch { if (S.loadToken !== token) return; }
       scheduleRender();
@@ -271,6 +272,7 @@ async function loadSizes() {
 // Shown size for a folder sum ({size, unknown}): a lower bound when some repositories were unreadable.
 const folderSizeText = f => (f.unknown ? '≥ ' : '') + sizeText(f.size);
 const sizeTitle = 'Image size: the sum of compressed image sizes. Layers shared between images are counted once per image, so registry storage is usually smaller.';
+const storageTitle = 'Storage used, as reported by the Azure management API (the figure the Azure portal shows): each layer counted once. For a geo-replicated registry, the home region.';
 function tileCount(c) {
   const r = curReg(), nested = (c.children || []).length;
   if (!c.isRepo) {
@@ -291,6 +293,7 @@ function folderView(n) {
   const kids = n.children || [];
   return h('div', {}, crumbs(), h('h1', {}, S.path ? S.path.split('/').pop() : curReg().name),
     h('div', { class: 'sub' }, `${n.count.toLocaleString()} repositor${n.count === 1 ? 'y' : 'ies'}`,
+      !S.path && S.regStorage[S.reg] != null ? h('span', { title: storageTitle }, '· ' + sizeText(S.regStorage[S.reg]) + ' storage used') : null,
       S.folderSizes[ckey(S.reg, S.path)] ? h('span', { title: sizeTitle }, '· ' + folderSizeText(S.folderSizes[ckey(S.reg, S.path)]) + ' image size') : null, h('button', { class: 'btn ghost', onclick: () => loadTree(true) }, icon('refresh'), 'Refresh')),
     kids.length ? h('div', { class: 'tiles' }, kids.map(c => h('button', { class: 'tile', onclick: () => { if ((c.children || []).length) S.expanded.add(c.path); go(S.reg, c.path); } },
       icon(c.isRepo ? 'box' : 'folder'), h('div', { class: 'n' }, c.name),
@@ -584,7 +587,10 @@ function regCard(st) {
       h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || (st.state === 'error' && !st.repos) ? '—' : num(st.repos || st.total)), h('div', { class: 'muted' }, 'repositories')),
       st.detail ? [h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.tags ? '—' : num(st.tags)), h('div', { class: 'muted' }, 'tags')),
         h('div', {}, h('div', { class: 'n' }, st.state === 'idle' || st.state === 'error' && !st.manifests ? '—' : num(st.manifests)), h('div', { class: 'muted' }, 'manifests'))] : null,
-      st.sizes ? h('div', { title: sizeTitle }, h('div', { class: 'n' }, st.state !== 'done' && !st.size ? '—' : (st.sizeUnknown ? '≥ ' : '') + sizeText(st.size)), h('div', { class: 'muted' }, 'image size')) : null),
+      st.storage != null ? h('div', { title: storageTitle }, h('div', { class: 'n' }, sizeText(st.storage)), h('div', { class: 'muted' }, 'storage used')) : null,
+      st.sizes && st.storage == null ? h('div', { title: sizeTitle }, h('div', { class: 'n' }, st.state !== 'done' && !st.size ? '—' : (st.sizeUnknown ? '≥ ' : '') + sizeText(st.size)), h('div', { class: 'muted' }, 'image size')) : null),
+    st.sizes && st.storage != null && st.state === 'done' ? h('div', { class: 'muted', style: 'font-size:12.5px', title: sizeTitle }, `Image size ${(st.sizeUnknown ? '≥ ' : '') + sizeText(st.size)} (shared layers counted per image)`) : null,
+    st.hasStorage && st.storageError && st.storage == null ? h('div', { class: 'muted', style: 'font-size:12.5px', title: st.storageError }, 'Storage used unavailable: ' + st.storageError) : null,
     !st.detail ? h('div', { class: 'muted', style: 'font-size:12.5px' }, st.type === 'ghcr' ? 'Repository names only here; open a repository for its tags and history.' : 'Generic OCI registries expose repository names only; tag and manifest counts need ACR.') : null,
     busy ? h('div', {}, h('div', { class: 'progress' }, h('span', { style: `width:${pct}%` })), h('div', { class: 'muted', style: 'font-size:12.5px' }, st.total ? `Reading repositories ${num(st.done)} / ${num(st.total)}` : 'Listing repositories…')) : null,
     st.detail && st.state === 'done' ? [ageBar(st.age, S.stats.ageLabels), h('div', { class: 'muted', style: 'font-size:12.5px' }, `${num(st.staleRepos)} stale (no update in ${S.stats.staleDays}+ days)`, st.failed ? ` · ${num(st.failed)} repositories unreadable` : '')] : null,
@@ -673,7 +679,9 @@ function dashboard() {
   const status = busy ? [`Reading ${t.collecting} of ${n}… totals are partial until it finishes.`] : last ? [`${n}, ${t.writable} writable. Updated `, when(last), '.'] : [`${n} configured.`];
   const done = st.registries.filter(r => r.detail && r.state === 'done');
   const bySize = t.sizes && S.topBy === 'size';
-  const sizeCol = t.sizes ? { label: 'Size', num: true, cell: r => sizeText(r.size) } : null;
+  const sizedRegs = st.registries.filter(r => r.sizes || r.hasStorage).length;
+  const storageSub = (t.storageRegs < sizedRegs ? `from Azure for ${t.storageRegs} of ${sizedRegs} registries · ` : 'from Azure · ') + `image size ${(t.sizeUnknown ? '≥ ' : '') + sizeText(t.size)}`;
+  const sizeCol = t.sizes ? { label: 'Image size', num: true, cell: r => sizeText(r.size) } : null;
   return h('div', {},
     h('section', { class: 'band dark hero' }, h('div', { class: 'wrap' },
       h('div', { class: 'eyebrow' }, 'Overview'),
@@ -683,7 +691,8 @@ function dashboard() {
       S.statsErr ? h('div', { class: 'note err' }, S.statsErr) : null,
       t.errors ? h('div', { class: 'note err', style: 'max-width:640px' }, `${t.errors} registr${t.errors === 1 ? 'y' : 'ies'} could not be read. Details are on the cards below.`) : null,
       h('div', { class: 'bigs' }, big('repos', 'Repositories', t.repos), big('tags', 'Tags', t.tags), big('manifests', 'Manifests', t.manifests),
-        t.sizes ? Object.assign(big('size', 'Image size', t.size, 'size', t.sizeUnknown ? `at least; ${num(t.sizeUnknown)} repositories unreadable` : 'shared layers counted per image', sizeText), { title: sizeTitle }) : null,
+        t.storageRegs ? Object.assign(big('storage', 'Storage used', t.storage, 'size', storageSub, sizeText), { title: storageTitle })
+          : t.sizes ? Object.assign(big('size', 'Image size', t.size, 'size', t.sizeUnknown ? `at least; ${num(t.sizeUnknown)} repositories unreadable` : 'shared layers counted per image', sizeText), { title: sizeTitle }) : null,
         big('stale', 'Stale repositories', t.staleRepos, t.staleRepos ? 'warn' : '', `no update in ${st.staleDays}+ days`)))),
     h('section', { class: 'band light' }, h('div', { class: 'wrap' },
       h('div', { class: 'sect-h' }, h('div', {}, h('h2', {}, 'Registries'), h('p', {}, 'Open one to browse, filter and clean up.'))),
