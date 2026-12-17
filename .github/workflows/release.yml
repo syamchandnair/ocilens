@@ -78,4 +78,13 @@ jobs:
           helm lint deploy/helm/ocilens
           helm package deploy/helm/ocilens --version "$VERSION" --app-version "$VERSION" --destination dist
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "dist/ocilens-${VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"
+          # GHCR can briefly report a just-uploaded manifest as "not found" when
+          # Helm tags it; retry instead of failing the release.
+          for attempt in 1 2 3 4; do
+            if helm push "dist/ocilens-${VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"; then
+              exit 0
+            fi
+            [ "$attempt" -lt 4 ] && { echo "::warning::helm push failed (attempt $attempt); retrying in $((attempt * 15))s"; sleep $((attempt * 15)); }
+          done
+          echo "::error::helm push failed after 4 attempts"
+          exit 1
